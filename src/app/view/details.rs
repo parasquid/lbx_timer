@@ -4,7 +4,9 @@ use crate::app::format::*;
 use crate::app::metrics::*;
 use crate::app::{App, Message};
 use crate::widgets::select_on_focus::select_on_focus;
-use iced::widget::{button, column, container, row, scrollable, text, text_input, Id, Space};
+use iced::widget::{
+    button, column, container, row, scrollable, text, text_editor, text_input, Id, Space,
+};
 use iced::{Element, Font, Length};
 
 impl App {
@@ -43,19 +45,22 @@ impl App {
                         .on_input(Message::NameChanged)
                         .padding(PAD_INPUT),
                 ),
-                text_input("Notes", &self.notes)
+                text_editor(&self.notes)
                     .id(Id::new("task-notes"))
-                    .on_input(Message::NotesChanged)
+                    .placeholder("Notes")
+                    .height(Length::Fixed(NOTES_HEIGHT))
+                    .on_action(Message::NotesEdited)
                     .padding(PAD_INPUT),
             ]
             .spacing(SPACE_L)
             .into()
         } else {
             // A past timer is part of the record: shown, not edited.
-            let notes = if self.notes.trim().is_empty() {
-                "No notes"
+            let notes = self.notes.text();
+            let notes = if notes.is_empty() {
+                "No notes".to_owned()
             } else {
-                self.notes.as_str()
+                notes
             };
             let name = if self.name.trim().is_empty() {
                 self.default_name()
@@ -76,10 +81,19 @@ impl App {
             .width(Length::Fill)
             .into()
         };
+        let move_timer = self
+            .selected_id
+            .as_ref()
+            .filter(|id| self.can_move_timer(id));
         container(
             column![
                 fields,
                 save_status,
+                move_timer.map(|id| {
+                    button("Move timer to its own session")
+                        .on_press(Message::RequestTimerMove(id.clone()))
+                        .style(button::secondary)
+                }),
                 text("Events").size(TEXT_HEADING),
                 scrollable(self.event_list())
                     .id(Id::new("events-scroll"))

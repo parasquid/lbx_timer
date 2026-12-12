@@ -36,6 +36,13 @@ impl Segment {
 /// order per task (the storage layer orders by event ID). The result is
 /// ordered by start time.
 pub fn segments(events: &[Event], live: Option<(&str, i64)>) -> Vec<Segment> {
+    segments_with_live(events, live)
+}
+
+pub(crate) fn segments_with_live<'a>(
+    events: &[Event],
+    live: impl IntoIterator<Item = (&'a str, i64)>,
+) -> Vec<Segment> {
     let mut open: HashMap<&str, &Event> = HashMap::new();
     let mut result = Vec::new();
     for event in events {
@@ -53,7 +60,7 @@ pub fn segments(events: &[Event], live: Option<(&str, i64)>) -> Vec<Segment> {
             ));
         }
     }
-    if let Some((task_id, elapsed_ms)) = live {
+    for (task_id, elapsed_ms) in live {
         if let Some(start) = open.get(task_id) {
             result.push((
                 start.id,

@@ -13,6 +13,7 @@ pub(crate) const TIMELINE_MIN_GAP_MS: i64 = 1_000;
 /// Default window. Taller than the single-timer layout so the linked timer
 /// list fits below the clock without scrolling the controls away.
 pub(crate) const WINDOW_SIZE: (f32, f32) = (480.0, 720.0);
+pub(crate) const MINI_WINDOW_SIZE: (f32, f32) = (360.0, 310.0);
 /// Widest the single-column layout (or the wide layout's left pane) grows.
 pub(crate) const NARROW_MAX_WIDTH: f32 = 640.0;
 /// From this window width on, Details and History move into a second pane.
@@ -27,6 +28,7 @@ pub(crate) const DISCLOSURE_HEIGHT: f32 = 44.0;
 pub(crate) const STATUS_OVERLAY_HEIGHT: f32 = 72.0;
 /// History's list in the single-column layout.
 pub(crate) const HISTORY_LIST_HEIGHT: f32 = 320.0;
+pub(crate) const NOTES_HEIGHT: f32 = 84.0;
 pub(crate) const EVENT_LOG_HEIGHT: f32 = 180.0;
 
 // Timer list.
@@ -106,7 +108,7 @@ pub(crate) const TIME_COLUMN_WIDTH: f32 = 80.0;
 /// A `00:00:00` column at body text size.
 pub(crate) const TIME_COLUMN_SMALL_WIDTH: f32 = 72.0;
 /// A time with the "… total" caption under it.
-pub(crate) const TIME_WITH_TOTAL_WIDTH: f32 = 84.0;
+pub(crate) const TIME_WITH_TOTAL_WIDTH: f32 = 132.0;
 /// Percent share in a history row.
 pub(crate) const SHARE_COLUMN_WIDTH: f32 = 40.0;
 /// Short columns: timeline start times and the history count.

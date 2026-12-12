@@ -51,8 +51,7 @@ fn readme_screenshots() {
     app.engine = Some(engine);
     app.focused_id = Some(continued[1].clone());
     app.selected_id = Some(continued[1].clone());
-    app.name = "Testing".into();
-    app.notes = "Checked reconnects and automatic time verification.".into();
+    app.load_selected();
     app.hubstaff_status = Some(HubstaffStatus::Tracking {
         project: Some("Demo project".into()),
     });

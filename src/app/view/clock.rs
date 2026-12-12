@@ -8,29 +8,41 @@ use iced::{Element, Font, Length};
 use lbx_timer::TimerState;
 
 impl App {
+    pub(super) fn clock_action(&self, timer: &lbx_timer::Timer) -> (&'static str, Option<Message>) {
+        match timer.state {
+            TimerState::Running => ("Pause", Some(Message::Pause(Some(timer.id.clone())))),
+            TimerState::Paused => (
+                "Resume",
+                self.can_start_timer()
+                    .then(|| Message::Start(timer.id.clone())),
+            ),
+            TimerState::Unstarted => (
+                "Start",
+                self.can_start_timer()
+                    .then(|| Message::Start(timer.id.clone())),
+            ),
+        }
+    }
+
     /// The large clock for the focused timer, with its primary action and
     /// End session. Every state uses the same slots so nothing moves.
     pub(crate) fn active_panel(&self) -> Element<'_, Message> {
         let can_start = self.can_start_timer();
         let focused = self.focused_timer();
-        let (state, elapsed_ms, title, action) = match focused {
+        let (state, total_ms, title, action) = match focused {
             Some(timer) => {
-                let action = match timer.state {
-                    TimerState::Running => button("Pause").on_press(Message::Pause),
-                    TimerState::Paused => button("Resume")
-                        .on_press_maybe(can_start.then_some(Message::Start(timer.id.clone()))),
-                    TimerState::Unstarted => button("Start")
-                        .on_press_maybe(can_start.then_some(Message::Start(timer.id.clone()))),
-                };
+                let (label, message) = self.clock_action(timer);
+                let action = button(label).on_press_maybe(message);
                 let state = match timer.state {
                     TimerState::Running => "RUNNING",
                     TimerState::Paused => "PAUSED",
                     TimerState::Unstarted => "IDLE",
                 };
-                // A continued timer's clock shows this session; the state line
-                // carries the running total of the whole piece of work.
                 let mut state = if timer.is_continued() {
-                    format!("{state} · {} in total", format_duration(timer.total_ms()))
+                    format!(
+                        "{state} · This session {}",
+                        format_duration(timer.elapsed_ms)
+                    )
                 } else {
                     state.to_owned()
                 };
@@ -39,7 +51,7 @@ impl App {
                 }
                 (
                     state,
-                    timer.elapsed_ms,
+                    timer.total_ms(),
                     compact_title(&timer.label()),
                     action,
                 )
@@ -79,7 +91,7 @@ impl App {
                     .width(Length::Fill)
                     .height(Length::Fixed(CLOCK_STATE_HEIGHT))
                     .center(),
-                text(format_duration(elapsed_ms))
+                text(format_duration(total_ms))
                     .font(Font::MONOSPACE)
                     .size(TEXT_CLOCK)
                     .width(Length::Fill)

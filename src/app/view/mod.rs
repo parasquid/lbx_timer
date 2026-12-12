@@ -4,6 +4,7 @@ mod clock;
 mod details;
 mod dialogs;
 mod history;
+mod mini;
 mod report;
 mod timers;
 mod widgets;
@@ -36,6 +37,10 @@ impl App {
             .into();
         }
 
+        if self.mini_mode {
+            return self.mini_layout();
+        }
+
         let layout = responsive(move |size| {
             if size.width >= WIDE_BREAKPOINT {
                 self.wide_layout()
@@ -48,6 +53,7 @@ impl App {
             layout.into(),
             self.status_banner(),
             self.resume_confirmation(),
+            self.timer_move_confirmation(),
             self.session_report(),
         ]))
         .width(Length::Fill)
@@ -59,14 +65,14 @@ impl App {
         row![
             text("LBX Timer").size(TEXT_APP_TITLE),
             Space::new().width(Length::Fill),
-            self.hubstaff_badge(),
+            self.hubstaff_badge(true),
         ]
         .height(Length::Fixed(TITLE_BAR_HEIGHT))
         .align_y(iced::Alignment::Center)
         .into()
     }
 
-    fn hubstaff_badge(&self) -> Element<'_, Message> {
+    fn hubstaff_badge(&self, show_project: bool) -> Element<'_, Message> {
         let Some(status) = self.hubstaff_status() else {
             return Space::new().into();
         };
@@ -103,6 +109,15 @@ impl App {
                 format!("Hubstaff status is unavailable: {reason}"),
             ),
         };
+        if !show_project {
+            label = match status {
+                HubstaffStatus::Tracking { .. } => "Hubstaff · Tracking",
+                HubstaffStatus::Stopped { .. } => "Hubstaff · Stopped",
+                HubstaffStatus::Checking => "Hubstaff · Checking",
+                HubstaffStatus::Unavailable { .. } => "Hubstaff · Unavailable",
+            }
+            .to_owned();
+        }
         if let Some(verification) = self.verification_label(None) {
             let connection = match status {
                 HubstaffStatus::Tracking { .. } => "Tracking",

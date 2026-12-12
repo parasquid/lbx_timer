@@ -144,6 +144,7 @@ impl Timer {
 pub struct CurrentSession {
     pub id: String,
     pub persisted: bool,
+    pub parallel: bool,
     pub timers: Vec<Timer>,
     next_number: i64,
 }
@@ -153,6 +154,7 @@ impl CurrentSession {
         Self {
             id: Uuid::new_v4().to_string(),
             persisted: false,
+            parallel: false,
             timers: vec![Timer::new(1)],
             next_number: 2,
         }
@@ -211,20 +213,20 @@ impl TimerEngine {
         // Close sessions first so their end time is the last checkpoint,
         // before the recovery event below touches `updated_at`.
         db.close_abandoned_sessions()?;
-        if let Some(task) = db.active_task()? {
-            if task.state == TaskState::Running {
-                db.transition(
-                    &task.id,
-                    EventKind::RecoveryPause,
-                    now,
-                    task.elapsed_ms,
-                    Some("Recovered after an unclean exit; time since the last checkpoint was not counted."),
-                )?;
-                notice = Some(
-                    "Recovered the previous task. Time after its last checkpoint was not counted."
-                        .to_owned(),
-                );
-            }
+        let abandoned = db.running_tasks()?;
+        if !abandoned.is_empty() {
+            let running: Vec<_> = abandoned
+                .iter()
+                .map(|task| (task.id.as_str(), task.elapsed_ms))
+                .collect();
+            db.save_running_batch(&running, now, Some((
+                EventKind::RecoveryPause,
+                Some("Recovered after an unclean exit; time since the last checkpoint was not counted."),
+            )))?;
+            notice = Some(
+                "Recovered the previous task. Time after its last checkpoint was not counted."
+                    .to_owned(),
+            );
         }
         Ok(Self {
             db,
@@ -249,6 +251,27 @@ impl TimerEngine {
 
     pub fn running(&self) -> Option<&Timer> {
         self.session.running()
+    }
+
+    pub fn running_timers(&self) -> impl Iterator<Item = &Timer> {
+        self.session
+            .timers
+            .iter()
+            .filter(|timer| timer.state == TimerState::Running)
+    }
+
+    pub fn set_parallel(&mut self, parallel: bool) -> Result<(), TimerError> {
+        if !parallel && self.running_timers().nth(1).is_some() {
+            return Err(AppError::InvalidTransition(
+                "Pause extra timers before switching to one timer at a time.".into(),
+            )
+            .into());
+        }
+        if self.session.persisted {
+            self.db.set_parallel(&self.session.id, parallel)?;
+        }
+        self.session.parallel = parallel;
+        Ok(())
     }
 
     /// All stored tasks, most recently updated first.
@@ -276,6 +299,7 @@ impl TimerEngine {
             .map(|index| sessions.remove(index))
             .unwrap_or_else(|| SessionSummary {
                 session: crate::storage::SessionRecord {
+                    parallel: self.session.parallel,
                     id: self.session.id.clone(),
                     started_at: as_of,
                     ended_at: None,
@@ -319,11 +343,11 @@ impl TimerEngine {
     /// the running timer when it is the current session.
     pub fn session_segments(&self, session_id: &str) -> Result<Vec<Segment>, TimerError> {
         let events = self.db.session_events(session_id)?;
-        let live = (self.session.id == session_id)
-            .then(|| self.session.running())
-            .flatten()
+        let live = self
+            .running_timers()
+            .filter(|_| self.session.id == session_id)
             .map(|t| (t.id.as_str(), t.raw_elapsed_ms()));
-        let segments = breakdown::segments(&events, live);
+        let segments = breakdown::segments_with_live(&events, live);
         Ok(crate::verification::reconciled_segments(
             segments,
             &self.db.time_verifications()?,
@@ -366,17 +390,12 @@ impl TimerEngine {
         now: DateTime<Utc>,
         mono_ms: u64,
     ) -> Result<(), TimerError> {
-        self.advance(now, mono_ms)?;
-        let Some(timer) = self.running() else {
-            return Ok(());
-        };
-        let (at, elapsed) = checkpoint
-            .filter(|(id, _, elapsed)| *id == timer.id && *elapsed <= timer.raw_elapsed_ms())
-            .map(|(_, at, elapsed)| (*at, *elapsed))
-            .unwrap_or((now, timer.raw_elapsed_ms()));
-        self.db
-            .begin_time_verification(&timer.id.clone(), at, elapsed, reason)?;
-        Ok(())
+        self.mark_timers_unverified(
+            checkpoint.map(std::slice::from_ref).unwrap_or_default(),
+            reason,
+            now,
+            mono_ms,
+        )
     }
 
     pub fn verified_checkpoint(
@@ -384,14 +403,46 @@ impl TimerEngine {
         now: DateTime<Utc>,
         mono_ms: u64,
     ) -> Result<Option<(String, DateTime<Utc>, i64)>, TimerError> {
+        Ok(self.verified_checkpoints(now, mono_ms)?.into_iter().next())
+    }
+
+    pub fn mark_timers_unverified(
+        &mut self,
+        checkpoints: &[(String, DateTime<Utc>, i64)],
+        reason: &str,
+        now: DateTime<Utc>,
+        mono_ms: u64,
+    ) -> Result<(), TimerError> {
         self.advance(now, mono_ms)?;
-        let Some(timer) = self.running() else {
-            return Ok(None);
-        };
-        let checkpoint = (timer.id.clone(), now, timer.raw_elapsed_ms());
+        let intervals: Vec<_> = self
+            .running_timers()
+            .map(|timer| {
+                let (at, elapsed) = checkpoints
+                    .iter()
+                    .find(|(id, _, elapsed)| *id == timer.id && *elapsed <= timer.raw_elapsed_ms())
+                    .map_or((now, timer.raw_elapsed_ms()), |(_, at, elapsed)| {
+                        (*at, *elapsed)
+                    });
+                (timer.id.clone(), at, elapsed)
+            })
+            .collect();
         self.db
-            .close_time_verification(&checkpoint.0, now, checkpoint.2)?;
-        Ok(Some(checkpoint))
+            .save_verification_checkpoints(&intervals, Some(reason))?;
+        Ok(())
+    }
+
+    pub fn verified_checkpoints(
+        &mut self,
+        now: DateTime<Utc>,
+        mono_ms: u64,
+    ) -> Result<Vec<(String, DateTime<Utc>, i64)>, TimerError> {
+        self.advance(now, mono_ms)?;
+        let checkpoints: Vec<_> = self
+            .running_timers()
+            .map(|timer| (timer.id.clone(), now, timer.raw_elapsed_ms()))
+            .collect();
+        self.db.save_verification_checkpoints(&checkpoints, None)?;
+        Ok(checkpoints)
     }
 
     pub fn save_verification_results(
@@ -424,8 +475,7 @@ impl TimerEngine {
         Ok(id)
     }
 
-    /// Remove a timer that has never run. Timers with recorded time stay in
-    /// the session until it ends, so the session total never loses time.
+    /// Remove a timer that has never run.
     pub fn remove_timer(&mut self, id: &str) -> Result<(), TimerError> {
         let index = self.session.index_of(id)?;
         if self.session.timers[index].is_persisted() {
@@ -460,7 +510,9 @@ impl TimerEngine {
             return Ok(());
         }
         let slept = self.advance(now, mono_ms)?;
-        let from_index = self.session.running_index();
+        let from_index = (!self.session.parallel)
+            .then(|| self.session.running_index())
+            .flatten();
         let from = from_index.map(|i| {
             let timer = &self.session.timers[i];
             (timer.id.as_str(), timer.raw_elapsed_ms())
@@ -481,8 +533,14 @@ impl TimerEngine {
             },
             TimerState::Running => return Ok(()),
         };
-        self.db
-            .switch_with_reason(&self.session.id, from, to, now, Some(reason))?;
+        self.db.start_or_switch(
+            &self.session.id,
+            self.session.parallel,
+            from,
+            to,
+            now,
+            Some(reason),
+        )?;
 
         if let Some(i) = from_index {
             self.session.timers[i].state = TimerState::Paused;
@@ -523,6 +581,52 @@ impl TimerEngine {
         )?;
         self.session.timers[index].state = TimerState::Paused;
         self.sync_clock(now, mono_ms);
+        Ok(())
+    }
+
+    pub fn pause_timer(
+        &mut self,
+        id: &str,
+        now: DateTime<Utc>,
+        mono_ms: u64,
+    ) -> Result<(), TimerError> {
+        self.advance(now, mono_ms)?;
+        let index = self.session.index_of(id)?;
+        let timer = &mut self.session.timers[index];
+        if timer.state == TimerState::Running {
+            self.db.transition(
+                id,
+                EventKind::Pause,
+                now,
+                timer.raw_elapsed_ms(),
+                Some("Triggered manually in LBX."),
+            )?;
+            timer.state = TimerState::Paused;
+        }
+        Ok(())
+    }
+
+    pub fn pause_all_with_reason(
+        &mut self,
+        now: DateTime<Utc>,
+        mono_ms: u64,
+        reason: &str,
+    ) -> Result<(), TimerError> {
+        self.advance(now, mono_ms)?;
+        let running: Vec<_> = self
+            .session
+            .timers
+            .iter()
+            .filter(|timer| timer.state == TimerState::Running)
+            .map(|timer| (timer.id.as_str(), timer.raw_elapsed_ms()))
+            .collect();
+        self.db
+            .save_running_batch(&running, now, Some((EventKind::Pause, Some(reason))))?;
+        for timer in &mut self.session.timers {
+            if timer.state == TimerState::Running {
+                timer.state = TimerState::Paused;
+            }
+        }
         Ok(())
     }
 
@@ -613,10 +717,18 @@ impl TimerEngine {
         if kept.len() + to_load.len() > MAX_TIMERS {
             return Err(TimerError::TooManyTimers);
         }
+        let inherit_parallel = (ending || !self.session.persisted)
+            && self
+                .db
+                .session(session_id)?
+                .is_some_and(|source| source.parallel);
         let loaded: Vec<Task> = to_load.into_iter().cloned().collect();
 
         if ending {
             self.end_session(now, mono_ms)?;
+        }
+        if inherit_parallel {
+            self.session.parallel = true;
         }
         self.session.timers.retain(|timer| !timer.is_pristine());
         if self.session.timers.is_empty() {
@@ -798,6 +910,14 @@ impl TimerEngine {
         }
     }
 
+    /// Split a recorded timer into its own saved session.
+    pub fn move_timer_to_own_session(&mut self, id: &str) -> Result<String, TimerError> {
+        let destination = Uuid::new_v4().to_string();
+        self.db.split_timer_session(id, &destination)?;
+        self.session.timers.retain(|timer| timer.id != id);
+        Ok(destination)
+    }
+
     /// Delete a saved task and its event timeline. Timers in the current
     /// session are protected.
     pub fn delete_history_task(&mut self, task_id: &str) -> Result<(), TimerError> {
@@ -816,38 +936,46 @@ impl TimerEngine {
         Ok(())
     }
 
-    /// Accumulate monotonic time into the running timer and checkpoint it.
-    /// Returns `true` when a sleep gap paused the running timer.
+    /// Save checkpoints together so one failed write cannot advance only some timers.
     fn advance(&mut self, now: DateTime<Utc>, mono_ms: u64) -> Result<bool, TimerError> {
-        let Some(index) = self.session.running_index() else {
-            self.sync_clock(now, mono_ms);
-            return Ok(false);
-        };
-        let timer = &mut self.session.timers[index];
-
         let mono_delta = mono_ms.saturating_sub(self.last_mono_ms);
         let wall_delta = now.timestamp_millis().saturating_sub(self.last_wall_ms);
         let bounded_mono = mono_delta.min(i64::MAX as u64) as i64;
-        let elapsed = timer.raw_elapsed_ms().saturating_add(bounded_mono);
-        let sleep_detected = wall_delta > bounded_mono + SLEEP_GAP_MS;
-
-        if sleep_detected {
-            self.db.transition(
-                &timer.id,
+        let running: Vec<_> = self
+            .session
+            .timers
+            .iter()
+            .filter(|timer| timer.state == TimerState::Running)
+            .map(|timer| {
+                (
+                    timer.id.as_str(),
+                    timer.raw_elapsed_ms().saturating_add(bounded_mono),
+                )
+            })
+            .collect();
+        let sleep_detected =
+            !running.is_empty() && wall_delta > bounded_mono.saturating_add(SLEEP_GAP_MS);
+        if !running.is_empty() && (sleep_detected || mono_delta > 0) {
+            let transition = sleep_detected.then_some((
                 EventKind::SleepPause,
-                now,
-                elapsed,
                 Some("System suspend or a long clock gap was detected; review before resuming."),
-            )?;
-            timer.elapsed_ms = elapsed - timer.excluded_ms;
-            timer.state = TimerState::Paused;
+            ));
+            self.db.save_running_batch(&running, now, transition)?;
+            for timer in &mut self.session.timers {
+                if timer.state == TimerState::Running {
+                    timer.elapsed_ms =
+                        timer.raw_elapsed_ms().saturating_add(bounded_mono) - timer.excluded_ms;
+                    if sleep_detected {
+                        timer.state = TimerState::Paused;
+                    }
+                }
+            }
+        }
+        if sleep_detected {
             self.notice = Some(
                 "Paused after the computer slept or its clock jumped; that time was not counted."
                     .to_owned(),
             );
-        } else if mono_delta > 0 {
-            self.db.checkpoint(&timer.id, now, elapsed)?;
-            timer.elapsed_ms = elapsed - timer.excluded_ms;
         }
         self.sync_clock(now, mono_ms);
         Ok(sleep_detected)

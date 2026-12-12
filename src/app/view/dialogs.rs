@@ -72,4 +72,34 @@ impl App {
                 .center_y(Length::Fill),
         )
     }
+    pub(crate) fn timer_move_confirmation(&self) -> Element<'_, Message> {
+        let Some(task) = self
+            .pending_timer_move
+            .as_deref()
+            .and_then(|id| self.history_task(id))
+        else {
+            return nothing();
+        };
+        let modal = container(
+            column![
+                text("Move timer to its own session?").size(TEXT_DIALOG_TITLE),
+                text(task.label()).width(Length::Fill),
+                text("Its recorded time, notes, and events will move with it. The original session will keep its other timers.").width(Length::Fill),
+                button("Move timer").on_press(Message::ConfirmTimerMove),
+                button("Cancel")
+                    .on_press(Message::CancelTimerMove)
+                    .style(button::secondary),
+            ]
+            .spacing(SPACE_L),
+        )
+        .padding(PAD_PAGE)
+        .width(Length::Fixed(DIALOG_WIDTH))
+        .style(container::rounded_box);
+
+        opaque(
+            container(modal)
+                .center_x(Length::Fill)
+                .center_y(Length::Fill),
+        )
+    }
 }

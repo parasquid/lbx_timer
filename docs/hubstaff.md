@@ -34,6 +34,12 @@ are never sent to Hubstaff.
 
 ## Automatic resume
 
+With **Parallel timers** enabled, Hubstaff stops pause all running timers at
+the same observation boundary. The next fresh tracking response resumes each
+timer that Hubstaff paused. The connection's readiness, stale detection, and
+audit reconciliation apply to each running timer. Local row controls pause one
+timer at a time, and overlapping time counts toward each timer's total.
+
 A confirmed Hubstaff stop remembers the ID of the local timer that was
 actually running, pauses it, and preserves its session. A fresh tracking
 observation resumes that same timer at observation time. If the user selects
@@ -48,8 +54,9 @@ timer or whichever History entry happens to be selected. Explicit local intent
 cancels it: Pause, End session, close, explicit Start/switch, loading another
 session, removing the target, or selecting a History record. Selecting a current
 session timer while Hubstaff is stopped explicitly chooses a new automatic
-target. Selecting a row while Hubstaff is running only focuses it and does not
-switch the running timer. Unknown/stale status cannot authorize selecting a new
+target. Successfully restoring a session while Hubstaff is confirmed stopped
+chooses its first restored timer as the new target. Choosing or restoring a
+timer while Hubstaff is tracking only focuses it. Unknown/stale status cannot authorize selecting a new
 target, but preserves the timer paused by Hubstaff observation.
 Restarting Hubstaff must not resurrect a timer from an ended session.
 
@@ -109,9 +116,9 @@ Retries occur automatically about every five seconds while fresh status is
 available. Log rotation that removes the necessary anchor can prevent automatic
 confirmation. The UI never labels missing evidence as confirmed.
 
-Schema 6 adds verification metadata through an automatic transactional upgrade
-from schema 5. Existing rows and local time are preserved. Supported migrations
-must remain available in future releases.
+Schema 7 stores each session's timer mode. It upgrades schema 5 or 6
+transactionally, carries forward verification metadata, and defaults legacy
+sessions to one timer at a time. Existing records and local time are preserved.
 
 ## Setup
 
@@ -225,3 +232,20 @@ passing fake-CLI tests alone does not establish compatibility with every
 Hubstaff version. The installed CLI's `--help` and observed JSON responses are
 the local interface reference. Cloud and deep-link documentation is retained
 separately in [hubstaff-reference.md](hubstaff-reference.md).
+
+## Local diagnostics
+
+LBX writes a diagnostic log beside the database, named
+`timer.sqlite3.hubstaff.log` for the default database. With `--db`, LBX appends
+`.hubstaff.log` to the supplied database filename. At 1 MiB, LBX rotates the
+file to `.hubstaff.log.1` and keeps one previous file. Log writes are best effort.
+Write failures are reported on standard error.
+
+To investigate a missed start, compare Hubstaff's `START_TRACKING` timestamp
+with the UTC timestamps in the LBX log. The log records the observer mode at
+boot, startup polls, status changes, failed polls and retry delays, local
+actions that cancel automatic starts, and start or resume outcomes. Poll request
+IDs link the start of a logged poll to its result within the same LBX process.
+Routine successful polls with unchanged status are omitted after startup.
+The diagnostic log stays on the machine and excludes raw Hubstaff CLI output,
+Hubstaff project names, timer names, and notes.

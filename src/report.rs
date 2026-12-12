@@ -142,6 +142,7 @@ mod tests {
         let at = Utc.timestamp_millis_opt(start).unwrap();
         SessionSummary {
             session: SessionRecord {
+                parallel: false,
                 id: id.into(),
                 started_at: at,
                 ended_at: Some(at),

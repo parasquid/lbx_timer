@@ -9,7 +9,7 @@ use thiserror::Error;
 
 /// The current database layout. Supported earlier releases (starting at 5)
 /// migrate transactionally; unknown future/experimental layouts are refused.
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 
 #[derive(Debug, Error)]
 pub enum AppError {
@@ -190,6 +190,7 @@ pub struct Event {
 
 #[derive(Debug, Clone)]
 pub struct SessionRecord {
+    pub parallel: bool,
     pub id: String,
     pub started_at: DateTime<Utc>,
     pub ended_at: Option<DateTime<Utc>>,
@@ -464,7 +465,7 @@ impl AppData {
         if is_empty {
             create_schema(&mut conn)?;
         }
-        migrate_verifications(&mut conn)?;
+        migrate_schema(&mut conn)?;
 
         Ok(Self { conn, _lock: lock })
     }
@@ -476,13 +477,7 @@ impl AppData {
         elapsed_start_ms: i64,
         reason: &str,
     ) -> Result<(), AppError> {
-        self.conn.execute(
-            "INSERT INTO time_verifications (task_id, started_at, elapsed_start_ms, reason)
-             SELECT ?1, ?2, ?3, ?4 WHERE NOT EXISTS
-             (SELECT 1 FROM time_verifications WHERE task_id = ?1 AND ended_at IS NULL)",
-            params![task_id, timestamp(&started_at), elapsed_start_ms, reason],
-        )?;
-        Ok(())
+        begin_verification(&self.conn, task_id, started_at, elapsed_start_ms, reason)
     }
 
     pub fn close_time_verification(
@@ -491,11 +486,26 @@ impl AppData {
         at: DateTime<Utc>,
         elapsed_ms: i64,
     ) -> Result<(), AppError> {
-        self.conn.execute(
-            "UPDATE time_verifications SET ended_at = ?2, elapsed_end_ms = ?3
-             WHERE task_id = ?1 AND ended_at IS NULL",
-            params![task_id, timestamp(&at), elapsed_ms],
-        )?;
+        close_verification(&self.conn, task_id, at, elapsed_ms)
+    }
+
+    pub(crate) fn save_verification_checkpoints(
+        &mut self,
+        checkpoints: &[(String, DateTime<Utc>, i64)],
+        unverified_reason: Option<&str>,
+    ) -> Result<(), AppError> {
+        if checkpoints.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        for (id, at, elapsed) in checkpoints {
+            if let Some(reason) = unverified_reason {
+                begin_verification(&tx, id, *at, *elapsed, reason)?;
+            } else {
+                close_verification(&tx, id, *at, *elapsed)?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -658,10 +668,22 @@ impl AppData {
         at: DateTime<Utc>,
         details: Option<&str>,
     ) -> Result<(), AppError> {
+        self.start_or_switch(session_id, false, from, to, at, details)
+    }
+
+    pub(crate) fn start_or_switch(
+        &mut self,
+        session_id: &str,
+        parallel: bool,
+        from: Option<(&str, i64)>,
+        to: SwitchTarget<'_>,
+        at: DateTime<Utc>,
+        details: Option<&str>,
+    ) -> Result<(), AppError> {
         let tx = self.conn.transaction()?;
         tx.execute(
-            "INSERT OR IGNORE INTO sessions (id, started_at) VALUES (?1, ?2)",
-            params![session_id, timestamp(&at)],
+            "INSERT OR IGNORE INTO sessions (id, started_at, parallel) VALUES (?1, ?2, ?3)",
+            params![session_id, timestamp(&at), parallel],
         )?;
         let ended_at: Option<String> = tx
             .query_row(
@@ -722,6 +744,42 @@ impl AppData {
         Ok(())
     }
 
+    pub(crate) fn set_parallel(&mut self, id: &str, parallel: bool) -> Result<(), AppError> {
+        self.conn.execute(
+            "UPDATE sessions SET parallel = ?2 WHERE id = ?1 AND ended_at IS NULL",
+            params![id, parallel],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn save_running_batch(
+        &mut self,
+        timers: &[(&str, i64)],
+        at: DateTime<Utc>,
+        transition: Option<(EventKind, Option<&str>)>,
+    ) -> Result<(), AppError> {
+        let tx = self.conn.transaction()?;
+        for &(id, elapsed) in timers {
+            if let Some((kind, details)) = transition {
+                apply_transition(
+                    &tx,
+                    id,
+                    kind,
+                    at,
+                    elapsed,
+                    Context {
+                        details,
+                        ..Context::default()
+                    },
+                )?;
+            } else {
+                checkpoint(&tx, id, at, elapsed)?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// End a linked session in one transaction.
     ///
     /// `running` carries the live elapsed time of the running timer, if any.
@@ -771,10 +829,21 @@ impl AppData {
                 }
             }
             SessionEnd::AppClose => {
-                if let Some((task_id, elapsed)) = running {
+                let open: Vec<(String, i64)> = {
+                    let mut statement = tx.prepare(
+                        "SELECT id, elapsed_ms FROM tasks WHERE session_id = ?1 AND state = 'running' ORDER BY position",
+                    )?;
+                    let rows =
+                        statement.query_map([session_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+                    rows.collect::<Result<_, _>>()?
+                };
+                for (task_id, saved_elapsed) in open {
+                    let elapsed = running
+                        .filter(|(id, _)| *id == task_id)
+                        .map_or(saved_elapsed, |(_, live)| live);
                     apply_transition(
                         &tx,
-                        task_id,
+                        &task_id,
                         EventKind::ClosePause,
                         at,
                         elapsed,
@@ -822,17 +891,7 @@ impl AppData {
         at: DateTime<Utc>,
         elapsed_ms: i64,
     ) -> Result<(), AppError> {
-        let changed = self.conn.execute(
-            "UPDATE tasks SET elapsed_ms = ?2, updated_at = ?3
-              WHERE id = ?1 AND state = 'running'",
-            params![task_id, elapsed_ms.max(0), timestamp(&at)],
-        )?;
-        if changed != 1 {
-            return Err(AppError::InvalidTransition(format!(
-                "cannot checkpoint task {task_id}: it is not running"
-            )));
-        }
-        Ok(())
+        checkpoint(&self.conn, task_id, at, elapsed_ms)
     }
 
     pub fn update_name_notes(
@@ -850,6 +909,43 @@ impl AppData {
             return Err(task_not_found(task_id));
         }
         self.task(task_id)?.ok_or_else(|| task_not_found(task_id))
+    }
+
+    /// Move a recorded timer to a closed session without rewriting its history.
+    pub(crate) fn split_timer_session(
+        &mut self,
+        task_id: &str,
+        destination_id: &str,
+    ) -> Result<(), AppError> {
+        let tx = self.conn.transaction()?;
+        let inserted = tx.execute(
+            "INSERT INTO sessions (id, started_at, ended_at, end_reason)
+             SELECT ?2, task.created_at, MAX(task.created_at, task.updated_at),
+                    COALESCE(source.end_reason, ?3)
+               FROM tasks task
+               JOIN sessions source ON source.id = task.session_id
+              WHERE task.id = ?1 AND task.state <> 'running'
+                AND EXISTS (
+                    SELECT 1 FROM tasks sibling
+                     WHERE sibling.session_id = task.session_id AND sibling.id <> task.id
+                )",
+            params![task_id, destination_id, SessionEnd::User.as_str()],
+        )?;
+        if inserted != 1 {
+            return Err(AppError::InvalidTransition(
+                "Pause the timer before moving it. Its session must contain another recorded timer."
+                    .into(),
+            ));
+        }
+        let moved = tx.execute(
+            "UPDATE tasks SET session_id = ?2 WHERE id = ?1",
+            params![task_id, destination_id],
+        )?;
+        if moved != 1 {
+            return Err(task_not_found(task_id));
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Delete a saved task and its event timeline in one transaction. A
@@ -897,6 +993,14 @@ impl AppData {
             .map_err(AppError::from)
     }
 
+    pub(crate) fn running_tasks(&self) -> Result<Vec<Task>, AppError> {
+        let mut statement = self.conn.prepare(&format!(
+            "SELECT {RAW_TASK_COLUMNS} FROM tasks WHERE state = 'running' ORDER BY position"
+        ))?;
+        let rows = statement.query_map([], row_task)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     pub fn active_task(&self) -> Result<Option<Task>, AppError> {
         // Recovery writes a checkpoint event and retains original local time.
         // Display/history queries instead use reconciled TASK_COLUMNS.
@@ -924,7 +1028,7 @@ impl AppData {
     pub fn session(&self, session_id: &str) -> Result<Option<SessionRecord>, AppError> {
         self.conn
             .query_row(
-                "SELECT id, started_at, ended_at, end_reason FROM sessions WHERE id = ?1",
+                "SELECT id, started_at, ended_at, end_reason, parallel FROM sessions WHERE id = ?1",
                 params![session_id],
                 row_session,
             )
@@ -934,7 +1038,7 @@ impl AppData {
 
     pub fn sessions(&self) -> Result<Vec<SessionRecord>, AppError> {
         let mut statement = self.conn.prepare(
-            "SELECT id, started_at, ended_at, end_reason FROM sessions ORDER BY started_at DESC",
+            "SELECT id, started_at, ended_at, end_reason, parallel FROM sessions ORDER BY started_at DESC",
         )?;
         let rows = statement.query_map([], row_session)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(AppError::from)
@@ -1098,6 +1202,55 @@ impl AppData {
     }
 }
 
+fn begin_verification(
+    conn: &Connection,
+    id: &str,
+    at: DateTime<Utc>,
+    elapsed: i64,
+    reason: &str,
+) -> Result<(), AppError> {
+    conn.execute(
+        "INSERT INTO time_verifications (task_id, started_at, elapsed_start_ms, reason)
+         SELECT ?1, ?2, ?3, ?4 WHERE NOT EXISTS
+         (SELECT 1 FROM time_verifications WHERE task_id = ?1 AND ended_at IS NULL)",
+        params![id, timestamp(&at), elapsed, reason],
+    )?;
+    Ok(())
+}
+
+fn close_verification(
+    conn: &Connection,
+    id: &str,
+    at: DateTime<Utc>,
+    elapsed: i64,
+) -> Result<(), AppError> {
+    conn.execute(
+        "UPDATE time_verifications SET ended_at = ?2, elapsed_end_ms = ?3
+         WHERE task_id = ?1 AND ended_at IS NULL",
+        params![id, timestamp(&at), elapsed],
+    )?;
+    Ok(())
+}
+
+fn checkpoint(
+    conn: &Connection,
+    task_id: &str,
+    at: DateTime<Utc>,
+    elapsed_ms: i64,
+) -> Result<(), AppError> {
+    let changed = conn.execute(
+        "UPDATE tasks SET elapsed_ms = ?2, updated_at = ?3
+              WHERE id = ?1 AND state = 'running'",
+        params![task_id, elapsed_ms.max(0), timestamp(&at)],
+    )?;
+    if changed != 1 {
+        return Err(AppError::InvalidTransition(format!(
+            "cannot checkpoint task {task_id}: it is not running"
+        )));
+    }
+    Ok(())
+}
+
 /// Returns `true` for a missing or empty database (the schema must be
 /// created) and `false` for a database at [`SCHEMA_VERSION`].
 fn check_schema(path: &Path) -> Result<bool, AppError> {
@@ -1115,7 +1268,7 @@ fn check_schema(path: &Path) -> Result<bool, AppError> {
         |row| row.get(0),
     )?;
     match (version, objects) {
-        (5 | SCHEMA_VERSION, _) => Ok(false),
+        (5 | 6 | SCHEMA_VERSION, _) => Ok(false),
         (0, 0) => Ok(true),
         _ => Err(AppError::UnsupportedSchema {
             path: path.to_path_buf(),
@@ -1183,15 +1336,15 @@ fn create_schema(conn: &mut Connection) -> Result<(), AppError> {
     Ok(())
 }
 
-/// Version 5's timer and event rows remain byte-for-byte equivalent. Only
-/// verification metadata is added, atomically, before version 6 is announced.
-fn migrate_verifications(conn: &mut Connection) -> Result<(), AppError> {
+/// Upgrade either supported legacy schema in one transaction.
+fn migrate_schema(conn: &mut Connection) -> Result<(), AppError> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version == SCHEMA_VERSION {
         return Ok(());
     }
     let tx = conn.transaction()?;
-    tx.execute_batch(
+    if version == 5 {
+        tx.execute_batch(
         "CREATE TABLE time_verifications (
              id INTEGER PRIMARY KEY AUTOINCREMENT,
              task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
@@ -1208,8 +1361,28 @@ fn migrate_verifications(conn: &mut Connection) -> Result<(), AppError> {
              CHECK (state = 'unverified' OR ended_at IS NOT NULL)
          );
          CREATE UNIQUE INDEX one_open_verification ON time_verifications(task_id) WHERE ended_at IS NULL;
-         CREATE INDEX verification_task ON time_verifications(task_id);
-         PRAGMA user_version = 6;",
+         CREATE INDEX verification_task ON time_verifications(task_id);",
+    )?;
+    }
+    tx.execute_batch(
+        "ALTER TABLE sessions ADD COLUMN parallel INTEGER NOT NULL DEFAULT 0 CHECK (parallel IN (0, 1));
+         DROP INDEX one_running_task;
+         CREATE INDEX running_tasks ON tasks(session_id) WHERE state = 'running';
+         CREATE TRIGGER exclusive_timer_insert BEFORE INSERT ON tasks
+         WHEN NEW.state = 'running' AND
+              (SELECT parallel FROM sessions WHERE id = NEW.session_id) = 0 AND
+              EXISTS (SELECT 1 FROM tasks WHERE session_id = NEW.session_id AND state = 'running')
+         BEGIN SELECT RAISE(ABORT, 'session already has a running timer'); END;
+         CREATE TRIGGER exclusive_timer_update BEFORE UPDATE OF state, session_id ON tasks
+         WHEN NEW.state = 'running' AND
+              (SELECT parallel FROM sessions WHERE id = NEW.session_id) = 0 AND
+              EXISTS (SELECT 1 FROM tasks WHERE session_id = NEW.session_id AND state = 'running' AND id <> NEW.id)
+         BEGIN SELECT RAISE(ABORT, 'session already has a running timer'); END;
+         CREATE TRIGGER exclusive_session_update BEFORE UPDATE OF parallel ON sessions
+         WHEN NEW.parallel = 0 AND
+              (SELECT COUNT(*) FROM tasks WHERE session_id = NEW.id AND state = 'running') > 1
+         BEGIN SELECT RAISE(ABORT, 'pause extra timers before switching modes'); END;
+         PRAGMA user_version = 7;",
     )?;
     tx.commit()?;
     Ok(())
@@ -1248,6 +1421,7 @@ fn row_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
     let ended_at: Option<String> = row.get(2)?;
     let end_reason: Option<String> = row.get(3)?;
     Ok(SessionRecord {
+        parallel: row.get(4)?,
         id: row.get(0)?,
         started_at: parse_timestamp(started_at).map_err(|error| conversion_error(1, error))?,
         ended_at: ended_at

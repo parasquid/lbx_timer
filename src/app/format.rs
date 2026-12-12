@@ -39,6 +39,18 @@ pub(crate) fn format_duration(milliseconds: i64) -> String {
     format!("{hours:02}:{minutes:02}:{seconds:02}")
 }
 
+/// Decimal hours, rounded to the nearest hundredth.
+pub(crate) fn format_decimal_hours(milliseconds: i64) -> String {
+    let hundredths = (milliseconds.max(0) / 1_000 + 18) / 36;
+    let hours = hundredths / 100;
+    let fraction = hundredths % 100;
+    if fraction % 10 == 0 {
+        format!("{hours}.{} h", fraction / 10)
+    } else {
+        format!("{hours}.{fraction:02} h")
+    }
+}
+
 /// A total that matches the rows shown above it: the sum of each part's
 /// whole seconds, as displayed by [`format_duration`]. Summing raw
 /// milliseconds could show, say, 3 s + 3 s = 7 s.
@@ -65,7 +77,7 @@ pub(crate) fn session_report_text(
         stamp(report.started_at()),
         stamp(report.last_activity()),
         stamp(generated_at),
-        format_duration(displayed_total(
+        format_decimal_hours(displayed_total(
             report.timers.iter().map(|timer| timer.elapsed_ms)
         ))
     );
@@ -83,7 +95,7 @@ pub(crate) fn session_report_text(
         output.push_str(&format!(
             "\n{} — {} ({})\n",
             timer.name,
-            format_duration(timer.elapsed_ms),
+            format_decimal_hours(timer.elapsed_ms),
             share.map_or_else(|| "—".into(), |value| format!("{value}%"))
         ));
         for note in &timer.notes {

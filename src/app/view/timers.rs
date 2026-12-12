@@ -6,7 +6,9 @@ use crate::app::metrics::*;
 use crate::app::style::tooltip_style;
 use crate::app::{App, Message};
 use crate::widgets::icons::{icon, Icon};
-use iced::widget::{button, column, container, row, scrollable, text, tooltip, Id, Space};
+use iced::widget::{
+    button, checkbox, column, container, row, scrollable, text, tooltip, Id, Space,
+};
 use iced::{Element, Font, Length};
 use lbx_timer::{Timer, TimerState, MAX_TIMERS};
 
@@ -45,16 +47,18 @@ impl App {
             .height(Length::Fixed(SMALL_BUTTON_HEIGHT));
         // Continuations are unique by series in the current session. Summing
         // each timer's corrected total includes its history exactly once.
-        let cumulative: Element<'_, Message> = if timers.iter().any(Timer::is_continued) {
+        let session_total = displayed_total(timers.iter().map(|timer| timer.elapsed_ms));
+        let has_continuations = timers.iter().any(Timer::is_continued);
+        let cumulative: Element<'_, Message> = if has_continuations {
+            let across_total = displayed_total(timers.iter().map(Timer::total_ms));
             container(
                 row![
                     text("Across sessions").size(TEXT_CAPTION),
+                    text(format_decimal_hours(across_total)).size(TEXT_CAPTION),
                     container(
-                        text(format_duration(displayed_total(
-                            timers.iter().map(Timer::total_ms)
-                        )))
-                        .font(Font::MONOSPACE)
-                        .size(TEXT_CAPTION)
+                        text(format_duration(across_total))
+                            .font(Font::MONOSPACE)
+                            .size(TEXT_CAPTION)
                     )
                     .id(Id::new("session-total-across-sessions"))
                     .width(Length::Fixed(TIME_COLUMN_WIDTH))
@@ -77,12 +81,13 @@ impl App {
                     column![
                         row![
                             text("This session").size(TEXT_BODY),
+                            (!has_continuations).then(|| {
+                                text(format_decimal_hours(session_total)).size(TEXT_CAPTION)
+                            }),
                             container(
-                                text(format_duration(displayed_total(
-                                    timers.iter().map(|timer| timer.elapsed_ms)
-                                )))
-                                .font(Font::MONOSPACE)
-                                .size(TEXT_DEFAULT)
+                                text(format_duration(session_total))
+                                    .font(Font::MONOSPACE)
+                                    .size(TEXT_DEFAULT)
                             )
                             .id(Id::new("session-total"))
                             .width(Length::Fixed(TIME_COLUMN_WIDTH))
@@ -101,7 +106,24 @@ impl App {
                 .align_y(iced::Alignment::Center)
                 .height(Length::Fixed(TIMERS_HEADER_HEIGHT)),
                 timer_list,
-                container(add).id(Id::new("add-timer")),
+                row![
+                    container(add).id(Id::new("add-timer")),
+                    Space::new().width(Length::Fill),
+                    checkbox(engine.session().parallel)
+                        .label("Parallel timers")
+                        .size(TEXT_BODY)
+                        .text_size(TEXT_BODY)
+                        .on_toggle_maybe(
+                            (engine.running_timers().nth(1).is_none())
+                                .then_some(Message::SetParallel)
+                        ),
+                    button(text("Mini mode").size(TEXT_BODY))
+                        .style(button::secondary)
+                        .on_press(Message::ToggleMiniMode),
+                ]
+                .spacing(SPACE_M)
+                .align_y(iced::Alignment::Center)
+                .height(Length::Fixed(SMALL_BUTTON_HEIGHT)),
             ]
             .spacing(SPACE_XS),
         )
@@ -151,7 +173,11 @@ impl App {
         // One click starts any timer; the running one is paused in
         // the same step, like a radio group.
         let (glyph, hint, toggle_message) = match timer.state {
-            TimerState::Running => (Icon::Pause, "Pause", Some(Message::Pause)),
+            TimerState::Running => (
+                Icon::Pause,
+                "Pause",
+                Some(Message::Pause(Some(timer.id.clone()))),
+            ),
             TimerState::Paused => (
                 Icon::Play,
                 "Resume",

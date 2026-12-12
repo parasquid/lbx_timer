@@ -27,7 +27,7 @@ impl App {
                     .size(TEXT_DEFAULT)
                     .width(Length::Fill)
                     .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
-                text(format_duration(timer.elapsed_ms))
+                text(format_decimal_hours(timer.elapsed_ms))
                     .font(Font::MONOSPACE)
                     .size(TEXT_BODY),
                 text(share.map_or_else(|| "—".into(), |value| format!("{value}%")))
@@ -138,7 +138,7 @@ impl App {
                         .size(TEXT_BODY)
                         .width(Length::Fill),
                     container(
-                        text(format_duration(displayed_total(
+                        text(format_decimal_hours(displayed_total(
                             report.timers.iter().map(|timer| timer.elapsed_ms)
                         )))
                         .font(Font::MONOSPACE)

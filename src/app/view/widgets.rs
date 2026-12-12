@@ -1,6 +1,6 @@
 //! Small view pieces shared by several panels.
 
-use crate::app::format::format_duration;
+use crate::app::format::{format_decimal_hours, format_duration};
 use crate::app::metrics::*;
 use crate::app::style::*;
 use crate::app::Message;
@@ -19,8 +19,7 @@ pub(crate) fn swatch<'a>(number: i64) -> Element<'a, Message> {
     swatch_color(timer_color(number))
 }
 
-/// This session's time, with the running total of the whole piece of work in
-/// a small second line when it spans several sessions.
+/// This session's time, with decimal hours for the cumulative total below it.
 pub(crate) fn elapsed_with_total<'a>(
     elapsed_ms: i64,
     total_ms: Option<i64>,
@@ -31,21 +30,24 @@ pub(crate) fn elapsed_with_total<'a>(
         .size(size)
         .width(Length::Fill)
         .align_x(iced::widget::text::Alignment::Right);
-    let content: Element<'a, Message> = match total_ms {
-        Some(total) => column![
-            elapsed,
-            text(format!("{} total", format_duration(total)))
-                .size(TEXT_CAPTION)
-                .width(Length::Fill)
-                .align_x(iced::widget::text::Alignment::Right),
-        ]
-        .into(),
-        None => elapsed.into(),
+    let total = match total_ms {
+        Some(total) => format!(
+            "{} total · {}",
+            format_duration(total),
+            format_decimal_hours(total),
+        ),
+        None => format_decimal_hours(elapsed_ms),
     };
-    container(content)
-        .width(Length::Fixed(TIME_WITH_TOTAL_WIDTH))
-        .center_y(Length::Fill)
-        .into()
+    container(column![
+        elapsed,
+        text(total)
+            .size(TEXT_CAPTION)
+            .width(Length::Fill)
+            .align_x(iced::widget::text::Alignment::Right),
+    ])
+    .width(Length::Fixed(TIME_WITH_TOTAL_WIDTH))
+    .center_y(Length::Fill)
+    .into()
 }
 
 /// A button label centered vertically in a fixed-height row button.

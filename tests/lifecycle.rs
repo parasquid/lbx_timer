@@ -154,6 +154,83 @@ fn event_triggers_survive_reopen_alongside_legacy_events() {
     assert_eq!(version, lbx_timer::storage::SCHEMA_VERSION);
 }
 
+fn simulate_schema_six(conn: &rusqlite::Connection) {
+    conn.execute_batch(
+        "DROP TRIGGER exclusive_timer_insert;
+         DROP TRIGGER exclusive_timer_update;
+         DROP TRIGGER exclusive_session_update;
+         DROP INDEX running_tasks;
+         ALTER TABLE sessions DROP COLUMN parallel;
+         CREATE UNIQUE INDEX one_running_task ON tasks((1)) WHERE state = 'running';
+         PRAGMA user_version = 6;",
+    )
+    .unwrap();
+}
+
+#[test]
+fn schema_six_migration_keeps_verification_and_defaults_to_exclusive() {
+    let db = Database::new();
+    let (session, id, interval);
+    {
+        let mut engine = TimerEngine::boot(db.open(), at(0), 0).unwrap();
+        session = engine.session().id.clone();
+        id = engine.timers()[0].id.clone();
+        engine.start(&id, at(0), 0).unwrap();
+        let checkpoint = engine.verified_checkpoint(at(1_000), 1_000).unwrap();
+        engine
+            .mark_time_unverified(checkpoint.as_ref(), "test outage", at(2_000), 2_000)
+            .unwrap();
+        engine.pause_for_close(at(3_000), 3_000).unwrap();
+        interval = engine.time_verifications().unwrap()[0].id;
+    }
+    let conn = rusqlite::Connection::open(&db.0).unwrap();
+    simulate_schema_six(&conn);
+    drop(conn);
+
+    for _ in 0..2 {
+        let data = db.open();
+        assert!(!data.session(&session).unwrap().unwrap().parallel);
+        assert_eq!(data.task(&id).unwrap().unwrap().elapsed_ms, 3_000);
+        assert_eq!(data.events(&id).unwrap().len(), 2);
+        assert_eq!(data.time_verifications().unwrap()[0].id, interval);
+    }
+}
+
+#[test]
+fn parallel_timers_account_for_overlap_and_close_independently() {
+    let db = Database::new();
+    let mut engine = TimerEngine::boot(db.open(), at(0), 0).unwrap();
+    let session = engine.session().id.clone();
+    let a = engine.timers()[0].id.clone();
+    let b = engine.add_timer().unwrap();
+    engine.set_parallel(true).unwrap();
+    engine.start(&a, at(0), 0).unwrap();
+    engine.start(&b, at(1_000), 1_000).unwrap();
+    engine.tick(at(2_000), 2_000).unwrap();
+    assert!(engine.set_parallel(false).is_err());
+    assert_eq!(engine.running_timers().count(), 2);
+    assert_eq!(engine.session_segments(&session).unwrap().len(), 2);
+    engine.pause_timer(&a, at(3_000), 3_000).unwrap();
+    assert_eq!(engine.running().unwrap().id, b);
+    engine.start(&a, at(4_000), 4_000).unwrap();
+    engine.pause_for_close(at(5_000), 5_000).unwrap();
+    drop(engine);
+
+    let mut engine = TimerEngine::boot(db.open(), at(6_000), 0).unwrap();
+    for id in [&a, &b] {
+        let task = engine.task(id).unwrap().unwrap();
+        assert_eq!(task.elapsed_ms, 4_000);
+        assert_eq!(task.state, TaskState::Paused);
+        let events = engine.events(id).unwrap();
+        assert_eq!(events.last().unwrap().kind, EventKind::ClosePause);
+        assert!(events.iter().all(|event| event.related_task_id.is_none()));
+    }
+    engine
+        .load_session(&session, lbx_timer::LoadMode::AddToCurrent, at(6_000), 0)
+        .unwrap();
+    assert!(engine.session().parallel);
+}
+
 #[test]
 fn schema_five_migrates_without_changing_existing_records_and_reopens() {
     let db = Database::new();
@@ -168,6 +245,7 @@ fn schema_five_migrates_without_changing_existing_records_and_reopens() {
         engine.end_session(at(5000), 5000).unwrap();
     }
     let conn = rusqlite::Connection::open(&db.0).unwrap();
+    simulate_schema_six(&conn);
     conn.execute_batch("DROP TABLE time_verifications; PRAGMA user_version = 5;")
         .unwrap();
     let original = std::fs::read(&db.0).unwrap();
@@ -815,4 +893,116 @@ fn a_refused_database_is_left_byte_for_byte_unchanged() {
         );
     }
     assert!(!files(&wal.0)[1].is_empty(), "fixture should keep its WAL");
+}
+
+#[test]
+fn moving_a_paused_timer_preserves_its_history_and_the_running_sibling() {
+    let db = Database::new();
+    let mut engine = TimerEngine::boot(db.open(), at(0), 0).unwrap();
+    let source = engine.session().id.clone();
+    let sibling = engine.timers()[0].id.clone();
+    let moved = engine.add_timer().unwrap();
+    engine.start(&moved, at(0), 0).unwrap();
+    engine
+        .update_name_notes(&moved, "Review", "A\n\nB")
+        .unwrap();
+    assert!(engine.move_timer_to_own_session(&moved).is_err());
+    let check = engine.verified_checkpoint(at(1_000), 1_000).unwrap();
+    engine
+        .mark_time_unverified(check.as_ref(), "timeout", at(2_000), 2_000)
+        .unwrap();
+    engine.start(&sibling, at(3_000), 3_000).unwrap();
+    let events = engine.events(&moved).unwrap();
+    let verifications = engine.time_verifications().unwrap();
+    let before = engine.task(&moved).unwrap().unwrap();
+    let destination = engine.move_timer_to_own_session(&moved).unwrap();
+    assert_eq!(engine.running().unwrap().id, sibling);
+    assert!(engine.timer(&moved).is_none());
+    assert!(engine.move_timer_to_own_session(&moved).is_err());
+    engine.pause_for_close(at(4_000), 4_000).unwrap();
+    drop(engine);
+
+    let mut engine = TimerEngine::boot(db.open(), at(5_000), 0).unwrap();
+    let task = engine.task(&moved).unwrap().unwrap();
+    assert_eq!(task.session_id, destination);
+    assert_eq!(task.name, before.name);
+    assert_eq!(task.notes, before.notes);
+    assert_eq!(task.position, before.position);
+    assert_eq!(task.series_id, before.series_id);
+    assert_eq!(task.elapsed_ms, before.elapsed_ms);
+    assert_eq!(engine.task(&sibling).unwrap().unwrap().session_id, source);
+    assert_eq!(engine.session_history().unwrap().len(), 2);
+    let after = engine.events(&moved).unwrap();
+    assert_eq!(
+        after.iter().map(|e| e.id).collect::<Vec<_>>(),
+        events.iter().map(|e| e.id).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        after.last().unwrap().related_task_id.as_deref(),
+        Some(sibling.as_str())
+    );
+    assert_eq!(
+        engine.time_verifications().unwrap()[0].id,
+        verifications[0].id
+    );
+
+    let ids = engine
+        .load_session(
+            &destination,
+            lbx_timer::LoadMode::AddToCurrent,
+            at(5_000),
+            0,
+        )
+        .unwrap();
+    let continued = engine.timer(&ids[0]).unwrap();
+    assert_eq!(continued.continues_task_id.as_deref(), Some(moved.as_str()));
+    assert_eq!(continued.total_ms(), before.elapsed_ms);
+}
+
+#[test]
+fn parallel_checkpoints_roll_back_together_and_recover_after_unclean_exit() {
+    let db = Database::new();
+    let mut engine = TimerEngine::boot(db.open(), at(0), 0).unwrap();
+    let a = engine.timers()[0].id.clone();
+    let b = engine.add_timer().unwrap();
+    engine.set_parallel(true).unwrap();
+    engine.start(&a, at(0), 0).unwrap();
+    engine.start(&b, at(0), 0).unwrap();
+
+    let conn = rusqlite::Connection::open(&db.0).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER fail_parallel_checkpoint BEFORE UPDATE OF elapsed_ms ON tasks
+         WHEN NEW.position = 2
+         BEGIN SELECT RAISE(ABORT, 'test checkpoint failure'); END;",
+    )
+    .unwrap();
+    assert!(engine.tick(at(1_000), 1_000).is_err());
+    for id in [&a, &b] {
+        assert_eq!(engine.task(id).unwrap().unwrap().elapsed_ms, 0);
+        assert_eq!(engine.timer(id).unwrap().elapsed_ms, 0);
+    }
+
+    conn.execute_batch("DROP TRIGGER fail_parallel_checkpoint;")
+        .unwrap();
+    engine.tick(at(2_000), 2_000).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER fail_close BEFORE UPDATE OF ended_at ON sessions
+         BEGIN SELECT RAISE(ABORT, 'test interrupted close'); END;",
+    )
+    .unwrap();
+    drop(engine);
+    conn.execute_batch("DROP TRIGGER fail_close;").unwrap();
+    drop(conn);
+
+    let engine = TimerEngine::boot(db.open(), at(5_000), 0).unwrap();
+    for id in [&a, &b] {
+        let saved = engine.task(id).unwrap().unwrap();
+        assert_eq!(saved.elapsed_ms, 2_000);
+        assert_eq!(saved.state, TaskState::Paused);
+        assert_eq!(
+            engine.events(id).unwrap().last().unwrap().kind,
+            EventKind::RecoveryPause
+        );
+    }
+    assert!(engine.running().is_none());
 }

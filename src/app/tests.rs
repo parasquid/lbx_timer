@@ -25,7 +25,14 @@ impl TempDb {
 
 impl Drop for TempDb {
     fn drop(&mut self) {
-        for suffix in ["", ".lock", "-wal", "-shm"] {
+        for suffix in [
+            "",
+            ".lock",
+            "-wal",
+            "-shm",
+            ".hubstaff.log",
+            ".hubstaff.log.1",
+        ] {
             let _ = std::fs::remove_file(format!("{}{suffix}", self.0.display()));
         }
     }
@@ -44,8 +51,13 @@ fn deliver(app: &mut App, messages: Vec<Message>) {
 }
 
 fn click_text(app: &mut App, label: &str) {
+    let size = if app.mini_mode {
+        MINI_WINDOW_SIZE
+    } else {
+        TALL
+    };
     let messages = {
-        let mut ui = iced_test::Simulator::with_size(Default::default(), TALL, app.view());
+        let mut ui = iced_test::Simulator::with_size(Default::default(), size, app.view());
         ui.click(label)
             .unwrap_or_else(|error| panic!("could not click {label:?}: {error}"));
         ui.into_messages().collect::<Vec<_>>()
@@ -54,8 +66,13 @@ fn click_text(app: &mut App, label: &str) {
 }
 
 fn click_id(app: &mut App, id: &str) {
+    let size = if app.mini_mode {
+        MINI_WINDOW_SIZE
+    } else {
+        TALL
+    };
     let messages = {
-        let mut ui = iced_test::Simulator::with_size(Default::default(), TALL, app.view());
+        let mut ui = iced_test::Simulator::with_size(Default::default(), size, app.view());
         ui.click(iced_test::selector::id(id.to_owned()))
             .unwrap_or_else(|error| panic!("could not click widget {id:?}: {error}"));
         ui.into_messages().collect::<Vec<_>>()
@@ -119,6 +136,13 @@ fn type_name(app: &mut App, value: &str) {
     deliver(app, messages);
 }
 
+fn paste_notes(app: &mut App, value: &str) {
+    let _ = app.update(Message::NotesEdited(text_editor::Action::SelectAll));
+    let _ = app.update(Message::NotesEdited(text_editor::Action::Edit(
+        text_editor::Edit::Paste(std::sync::Arc::new(value.to_owned())),
+    )));
+}
+
 /// Stored events of the timer shown in Details.
 fn selected_events(app: &App) -> Vec<Event> {
     app.selected_id
@@ -166,7 +190,7 @@ fn report_hubstaff(
 fn start_hubstaff_timer(app: &mut App, id: &str) -> u64 {
     let _ = app.update(Message::Start(id.to_owned()));
     assert!(
-        engine(app).running().is_none(),
+        state_of(app, id) != TimerState::Running,
         "the direct Start message must wait for fresh Hubstaff state"
     );
     let intent = app
@@ -687,7 +711,7 @@ fn selecting_current_task_while_stopped_arms_that_timer_for_tracking() {
     let _ = app.update(Message::SelectTask(second.clone()));
     assert_eq!(app.focused_id.as_deref(), Some(second.as_str()));
     assert_eq!(
-        app.hubstaff_resume_target.as_ref().unwrap().timer_id,
+        app.hubstaff_resume_target.as_ref().unwrap().timer_ids[0],
         second
     );
     assert!(engine(&app).running().is_none());
@@ -743,14 +767,17 @@ fn selecting_paused_timer_two_while_stopped_replaces_the_resume_target() {
     );
     assert_eq!(state_of(&app, &first), TimerState::Paused);
     assert_eq!(state_of(&app, &second), TimerState::Paused);
-    assert_eq!(app.hubstaff_resume_target.as_ref().unwrap().timer_id, first);
+    assert_eq!(
+        app.hubstaff_resume_target.as_ref().unwrap().timer_ids[0],
+        first
+    );
 
     let second_row = bounds_for(&app, &format!("timer-row-{second}"));
     assert!(second_row.y >= 0.0 && second_row.y + second_row.height <= SIZE.1);
     click_id(&mut app, &format!("timer-row-{second}"));
     assert!(engine(&app).running().is_none());
     assert_eq!(
-        app.hubstaff_resume_target.as_ref().unwrap().timer_id,
+        app.hubstaff_resume_target.as_ref().unwrap().timer_ids[0],
         second
     );
 
@@ -836,9 +863,40 @@ fn hubstaff_startup_intent_survives_readiness_failure_until_fresh_tracking() {
 }
 
 #[test]
+fn hubstaff_diagnostics_capture_failed_poll_and_manual_override() {
+    let (db, mut app) = hubstaff_app("hubstaff-diagnostics");
+    let path = db.0.with_added_extension("hubstaff.log");
+    app.diagnostics = Some(diagnostics::Diagnostics::beside_database(db.0.clone()));
+
+    let _ = app.begin_hubstaff_poll(None);
+    let request = app.hubstaff_poll_id;
+    let _ = app.handle_hubstaff_poll(request, None, Err(ProviderError("not ready yet".into())));
+    let id = timer_ids(&app)[0].clone();
+    let _ = app.update(Message::Start(id));
+    let request = app.hubstaff_poll_id;
+    let intent = app.pending_start.as_ref().map(|(_, intent)| *intent);
+    let _ = app.handle_hubstaff_poll(
+        request,
+        intent,
+        Ok(HubstaffSnapshot {
+            tracking: true,
+            project: Some("private project".into()),
+        }),
+    );
+
+    let log = std::fs::read_to_string(path).unwrap();
+    assert!(log.contains("poll_begin request=1 check_readiness=true"));
+    assert!(log.contains("error=\"not ready yet\" failures=1 retry_ms=2000"));
+    assert!(log.contains("startup_cancelled action=manual_start"));
+    assert!(log.contains("manual_start_result request=2"));
+    assert!(log.contains("started=true"));
+    assert!(!log.contains("private project"));
+}
+
+#[test]
 fn local_pause_end_and_close_cancel_pending_hubstaff_startup_follow() {
     let (_pause_db, mut paused) = hubstaff_app("hubstaff-startup-pause-cancel");
-    let _ = paused.update(Message::Pause);
+    let _ = paused.update(Message::Pause(None));
     let pause_timer = timer_ids(&paused)[0].clone();
     report_hubstaff(
         &mut paused,
@@ -1068,7 +1126,7 @@ fn hubstaff_failed_automatic_resume_is_consumed_until_the_user_retries() {
 fn hubstaff_manual_actions_cancel_the_armed_resume_target() {
     let (_pause_db, mut paused, paused_id, _) =
         hubstaff_app_with_auto_resume_target("hubstaff-manual-pause");
-    let _ = paused.update(Message::Pause);
+    let _ = paused.update(Message::Pause(None));
     assert!(paused.hubstaff_resume_target.is_none());
     report_hubstaff(
         &mut paused,
@@ -1181,7 +1239,7 @@ fn hubstaff_explicit_start_wins_and_focus_selects_next_stopped_target() {
     assert!(row.x >= 0.0 && row.x + row.width <= SIZE.0);
     let _ = focused.update(Message::FocusTimer(other_id.clone()));
     assert_eq!(
-        focused.hubstaff_resume_target.as_ref().unwrap().timer_id,
+        focused.hubstaff_resume_target.as_ref().unwrap().timer_ids[0],
         other_id
     );
     report_hubstaff(
@@ -1197,7 +1255,7 @@ fn hubstaff_explicit_start_wins_and_focus_selects_next_stopped_target() {
 }
 
 #[test]
-fn hubstaff_task_selection_and_session_load_cancel_the_armed_resume_target() {
+fn hubstaff_history_selection_cancels_resume_and_session_load_replaces_target() {
     let select_db = TempDb::new("hubstaff-select-cancels");
     let (_, [history_task, ..]) = seed_linked_session(&select_db.0);
     let mut selected = App::at_path_with_observer(
@@ -1246,7 +1304,12 @@ fn hubstaff_task_selection_and_session_load_cancel_the_armed_resume_target() {
     );
     assert!(loaded.hubstaff_resume_target.is_some());
     loaded.load_into_session(source_session, LoadMode::AddToCurrent);
-    assert!(loaded.hubstaff_resume_target.is_none());
+    let restored = loaded.focused_id.clone().unwrap();
+    assert_eq!(state_of(&loaded, &restored), TimerState::Unstarted);
+    assert_eq!(
+        loaded.hubstaff_resume_target.as_ref().unwrap().timer_ids[0],
+        restored
+    );
     report_hubstaff(
         &mut loaded,
         None,
@@ -1256,7 +1319,206 @@ fn hubstaff_task_selection_and_session_load_cancel_the_armed_resume_target() {
         }),
     );
     assert_eq!(state_of(&loaded, &loaded_timer), TimerState::Paused);
-    assert!(engine(&loaded).running().is_none());
+    assert_eq!(state_of(&loaded, &restored), TimerState::Running);
+}
+
+#[test]
+fn mini_mode_controls_the_same_timers_and_restores_full_view() {
+    let db = TempDb::new("mini-mode");
+    let mut app = App::at_path(db.0.clone());
+    click_text(&mut app, "Details");
+    click_text(&mut app, "+ Add timer");
+    click_text(&mut app, "Parallel timers");
+    let ids = timer_ids(&app);
+    click_id(&mut app, &format!("timer-toggle-{}", ids[0]));
+    let session = engine(&app).session().id.clone();
+
+    click_text(&mut app, "Mini mode");
+    assert!(app.mini_mode);
+    assert!(has_id_at(&app, "mini-layout", MINI_WINDOW_SIZE));
+    assert!(!has_id_at(&app, "details-panel", MINI_WINDOW_SIZE));
+    assert_eq!(app.focused_id.as_deref(), Some(ids[0].as_str()));
+    for id in ["mini-timer-picker", "mini-primary-action"] {
+        let bounds = bounds_at(&app, id, MINI_WINDOW_SIZE);
+        assert!(bounds.x >= 0.0 && bounds.x + bounds.width <= MINI_WINDOW_SIZE.0);
+        assert!(bounds.y >= 0.0 && bounds.y + bounds.height <= MINI_WINDOW_SIZE.1);
+    }
+
+    let select_timer = |app: &mut App, index: usize| {
+        click_id(app, "mini-timer-picker");
+        click_id(app, &format!("mini-choice-{}", ids[index]));
+    };
+    select_timer(&mut app, 1);
+    assert_eq!(app.focused_id.as_deref(), Some(ids[1].as_str()));
+    click_id(&mut app, "mini-primary-action");
+    assert_eq!(engine(&app).running_timers().count(), 2);
+    assert_text(&app, "2 running");
+    snapshot(&app, MINI_WINDOW_SIZE, "lbx-timer-mini");
+
+    select_timer(&mut app, 0);
+    assert_eq!(app.focused_id.as_deref(), Some(ids[0].as_str()));
+    click_id(&mut app, "mini-primary-action");
+    assert_eq!(state_of(&app, &ids[0]), TimerState::Paused);
+    assert_eq!(state_of(&app, &ids[1]), TimerState::Running);
+    click_text(&mut app, "Full view");
+    assert!(!app.mini_mode);
+    assert!(has_id(&app, "details-panel"));
+    assert_eq!(engine(&app).session().id, session);
+    assert_eq!(state_of(&app, &ids[1]), TimerState::Running);
+}
+
+#[test]
+fn mini_action_hit_area_matches_its_visible_edges() {
+    let db = TempDb::new("mini-action-edges");
+    let mut app = App::at_path(db.0.clone());
+    let _ = app.update(Message::ToggleMiniMode);
+    let bounds = bounds_at(&app, "mini-primary-action", MINI_WINDOW_SIZE);
+    assert_eq!(bounds.height, BUTTON_HEIGHT);
+    for (x, y, inside) in [
+        (bounds.x + 2.0, bounds.y + 2.0, true),
+        (
+            bounds.x + bounds.width - 2.0,
+            bounds.y + bounds.height - 2.0,
+            true,
+        ),
+        (bounds.center_x(), bounds.y - 2.0, false),
+        (bounds.center_x(), bounds.y + bounds.height + 2.0, false),
+    ] {
+        let mut ui =
+            iced_test::Simulator::with_size(Default::default(), MINI_WINDOW_SIZE, app.view());
+        ui.point_at(iced::Point::new(x, y));
+        ui.simulate(iced_test::simulator::click());
+        assert_eq!(
+            ui.into_messages()
+                .any(|message| matches!(message, Message::Start(_))),
+            inside
+        );
+    }
+}
+
+#[test]
+fn mini_full_view_works_with_the_timer_picker_open() {
+    let (_db, mut app) = hubstaff_app("mini-return");
+    for _ in 0..5 {
+        let _ = app.update(Message::AddTimer);
+    }
+    let _ = app.update(Message::ToggleMiniMode);
+    click_id(&mut app, "mini-timer-picker");
+    assert!(app.mini_picker_open);
+    let messages = {
+        let mut ui =
+            iced_test::Simulator::with_size(Default::default(), (360.0, 145.0), app.view());
+        ui.click("Full view").unwrap();
+        ui.into_messages().collect()
+    };
+    deliver(&mut app, messages);
+    assert!(!app.mini_mode, "the first click should return to Full view");
+    assert!(!app.mini_picker_open);
+}
+
+#[test]
+fn parallel_timers_pause_independently_and_fit_the_default_window() {
+    let db = TempDb::new("parallel-controls");
+    let mut app = App::at_path(db.0.clone());
+    click_text(&mut app, "Parallel timers");
+    for _ in 0..3 {
+        click_text(&mut app, "+ Add timer");
+    }
+    let ids = timer_ids(&app);
+    for id in &ids[..2] {
+        click_id(&mut app, &format!("timer-toggle-{id}"));
+    }
+    assert_eq!(engine(&app).running_timers().count(), 2);
+    let fourth = bounds_for(&app, &format!("timer-toggle-{}", ids[3]));
+    assert!(fourth.y + fourth.height <= SIZE.1);
+    // The first row pauses itself while the second remains focused and runs.
+    click_id(&mut app, &format!("timer-toggle-{}", ids[0]));
+    assert_eq!(state_of(&app, &ids[0]), TimerState::Paused);
+    assert_eq!(state_of(&app, &ids[1]), TimerState::Running);
+    assert_eq!(app.focused_id.as_deref(), Some(ids[1].as_str()));
+    click_text(&mut app, "Pause");
+    assert!(engine(&app).running().is_none());
+    click_text(&mut app, "Parallel timers");
+    assert!(!engine(&app).session().parallel);
+}
+
+#[test]
+fn hubstaff_resumes_all_parallel_timers_it_paused() {
+    let (_db, mut app) = hubstaff_app("parallel-hubstaff");
+    let _ = app.update(Message::SetParallel(true));
+    let _ = app.update(Message::AddTimer);
+    let _ = app.update(Message::AddTimer);
+    let ids = timer_ids(&app);
+    for id in &ids {
+        start_hubstaff_timer(&mut app, id);
+    }
+    click_id(&mut app, &format!("timer-toggle-{}", ids[2]));
+    assert_eq!(engine(&app).running_timers().count(), 2);
+    report_hubstaff(&mut app, None, Err(ProviderError("timeout".into())));
+    assert_eq!(app.time_verifications.len(), 2);
+    report_hubstaff(
+        &mut app,
+        None,
+        Ok(HubstaffSnapshot {
+            tracking: false,
+            project: None,
+        }),
+    );
+    assert!(engine(&app).running().is_none());
+    assert!(app
+        .time_verifications
+        .iter()
+        .all(|interval| interval.ended_at.is_some()));
+    report_hubstaff(
+        &mut app,
+        None,
+        Ok(HubstaffSnapshot {
+            tracking: true,
+            project: None,
+        }),
+    );
+    assert_eq!(engine(&app).running_timers().count(), 2);
+    assert_eq!(state_of(&app, &ids[2]), TimerState::Paused);
+}
+
+#[test]
+fn hubstaff_start_follows_a_session_restored_before_tracking() {
+    let db = TempDb::new("hubstaff-restored-before-tracking");
+    let (source, _) = seed_linked_session(&db.0);
+    let mut app = App::at_path_with_observer(
+        db.0.clone(),
+        ObserverConfig::Hubstaff("/fake/HubstaffCLI.bin.x86_64".into()),
+    );
+    report_hubstaff(
+        &mut app,
+        None,
+        Ok(HubstaffSnapshot {
+            tracking: false,
+            project: None,
+        }),
+    );
+    click_text(&mut app, "History");
+    click_id(&mut app, &format!("history-row-{source}"));
+    click_id(&mut app, &format!("resume-session-{source}"));
+    let restored = app.focused_id.clone().unwrap();
+    assert_eq!(state_of(&app, &restored), TimerState::Unstarted);
+    assert!(engine(&app).events(&restored).unwrap().is_empty());
+
+    for _ in 0..2 {
+        report_hubstaff(
+            &mut app,
+            None,
+            Ok(HubstaffSnapshot {
+                tracking: true,
+                project: None,
+            }),
+        );
+    }
+    assert_eq!(state_of(&app, &restored), TimerState::Running);
+    let events = engine(&app).events(&restored).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind, EventKind::Start);
+    assert_eq!(events[0].elapsed_ms, 0);
 }
 
 #[test]
@@ -1398,7 +1660,7 @@ fn hubstaff_stale_state_marks_a_running_timer_unverified_until_audit_confirmatio
 #[test]
 fn hubstaff_connection_recovery_respects_local_cancellation_and_system_sleep() {
     for action in [
-        Message::Pause,
+        Message::Pause(None),
         Message::EndSession,
         Message::CloseRequested(iced::window::Id::unique()),
     ] {
@@ -1608,7 +1870,7 @@ fn resuming_an_adjusted_timer_uses_original_local_time_for_the_next_verification
     let id = timer_ids(&app)[0].clone();
     start_hubstaff_timer(&mut app, &id);
     app.monotonic_start -= Duration::from_millis(500);
-    app.hubstaff_verified_checkpoint.as_mut().unwrap().1 -= chrono::Duration::milliseconds(500);
+    app.hubstaff_verified_checkpoints[0].1 -= chrono::Duration::milliseconds(500);
     report_hubstaff(&mut app, None, Err(ProviderError("timeout".into())));
     report_hubstaff(
         &mut app,
@@ -1635,7 +1897,7 @@ fn resuming_an_adjusted_timer_uses_original_local_time_for_the_next_verification
     click_text(&mut app, "Pause");
     start_hubstaff_timer(&mut app, &id);
     assert_eq!(
-        app.hubstaff_verified_checkpoint.as_ref().unwrap().2,
+        app.hubstaff_verified_checkpoints[0].2,
         engine(&app).timer(&id).unwrap().raw_elapsed_ms()
     );
 }
@@ -1717,14 +1979,14 @@ fn selected_timer_target_survives_pause_retry_and_needs_a_fresh_tracking_poll() 
     );
     assert!(app.hubstaff_pause_retry);
     assert_eq!(
-        app.hubstaff_resume_candidate.as_ref().unwrap().timer_id,
+        app.hubstaff_resume_candidate.as_ref().unwrap().timer_ids[0],
         first
     );
 
     click_id(&mut app, &format!("timer-row-{second}"));
     assert!(app.hubstaff_resume_candidate.is_none());
     assert_eq!(
-        app.hubstaff_resume_target.as_ref().unwrap().timer_id,
+        app.hubstaff_resume_target.as_ref().unwrap().timer_ids[0],
         second
     );
     assert_eq!(state_of(&app, &second), TimerState::Unstarted);
@@ -1740,7 +2002,7 @@ fn selected_timer_target_survives_pause_retry_and_needs_a_fresh_tracking_poll() 
     assert!(app.hubstaff_pause_retry);
     assert!(app.hubstaff_resume_candidate.is_none());
     assert_eq!(
-        app.hubstaff_resume_target.as_ref().unwrap().timer_id,
+        app.hubstaff_resume_target.as_ref().unwrap().timer_ids[0],
         second
     );
     report_hubstaff(
@@ -1761,7 +2023,7 @@ fn selected_timer_target_survives_pause_retry_and_needs_a_fresh_tracking_poll() 
     assert!(!app.hubstaff_pause_retry);
     assert_eq!(state_of(&app, &first), TimerState::Paused);
     assert_eq!(
-        app.hubstaff_resume_target.as_ref().unwrap().timer_id,
+        app.hubstaff_resume_target.as_ref().unwrap().timer_ids[0],
         second
     );
     report_hubstaff(
@@ -1893,7 +2155,7 @@ fn hubstaff_pause_retry_freezes_detection_time_across_retries_and_user_actions()
     );
 
     app.monotonic_start = Instant::now() - Duration::from_secs(20);
-    let _ = app.update(Message::Pause);
+    let _ = app.update(Message::Pause(None));
     assert!(app.hubstaff_resume_candidate.is_none());
     assert_eq!(
         engine(&app).timer(&id).unwrap().elapsed_ms,
@@ -1957,7 +2219,7 @@ fn hubstaff_end_session_keeps_tracking_independent_and_pause_cancels_a_pending_s
     let _ = app.update(Message::Start(second.clone()));
     let intent = app.pending_start.as_ref().unwrap().1;
     let request_id = app.hubstaff_poll_id;
-    let _ = app.update(Message::Pause);
+    let _ = app.update(Message::Pause(None));
     let _ = app.update(Message::HubstaffPolled {
         request_id,
         start_intent: Some(intent),
@@ -2175,10 +2437,10 @@ fn aggregate_report_opens_from_history_with_all_timer_notes_and_copyable_summary
     let card = bounds_for(&app, "active-panel");
     click_id(&mut app, &format!("report-session-{source}"));
     assert_text(&app, "Session report");
-    assert_text(&app, "00:47:00");
-    assert_text(&app, "00:30:00");
-    assert_text(&app, "00:15:00");
-    assert_text(&app, "00:02:00");
+    assert_text(&app, "0.78 h");
+    assert_text(&app, "0.5 h");
+    assert_text(&app, "0.25 h");
+    assert_text(&app, "0.03 h");
     assert_text(&app, "Implemented dice types.\nAdded unit tests.");
     assert_text(&app, "Added more dice variants.");
     assert_text(&app, "Local play flow.");
@@ -2207,15 +2469,15 @@ fn aggregate_report_opens_from_history_with_all_timer_notes_and_copyable_summary
         }
     }
     let copied = app.report_text().unwrap();
-    assert!(copied.contains("Total tracked time: 00:47:00"));
-    assert!(copied.contains("Multiple dice types — 00:30:00 (64%)"));
+    assert!(copied.contains("Total tracked time: 0.78 h"));
+    assert!(copied.contains("Multiple dice types — 0.5 h (64%)"));
     assert!(copied.contains("    Implemented dice types.\n    Added unit tests."));
     assert_eq!(copied.matches("Local play flow.").count(), 1);
     click_id(&mut app, "report-copy");
     assert_eq!(app.report_text().unwrap(), copied);
     app.report.as_mut().unwrap().generated_at = at(4_620_000);
-    snapshot(&app, SIZE, "lbx-timer-aggregate-report");
-    snapshot(&app, (1280.0, 800.0), "lbx-timer-aggregate-report-wide");
+    snapshot(&app, SIZE, "lbx-timer-decimal-hours-report");
+    snapshot(&app, (1280.0, 800.0), "lbx-timer-decimal-hours-report-wide");
     click_id(&mut app, "report-recordings-toggle");
     assert!(app.report.as_ref().unwrap().show_recordings);
     assert!(has_id(&app, &format!("report-recording-{source}")));
@@ -2226,12 +2488,42 @@ fn aggregate_report_opens_from_history_with_all_timer_notes_and_copyable_summary
 }
 
 #[test]
+fn session_total_shows_decimal_hours_with_stable_controls() {
+    let db = TempDb::new("clock-decimal-hours");
+    let mut app = App::at_path(db.0.clone());
+    let card = bounds_for(&app, "active-panel");
+    let action = bounds_for(&app, "primary-action");
+    assert_text(&app, "0.0 h");
+
+    click_text(&mut app, "Start");
+    let (now, mono) = app.now_and_mono();
+    let elapsed = 24 * 60 * 1_000;
+    app.engine
+        .as_mut()
+        .unwrap()
+        .tick(
+            now + chrono::Duration::milliseconds(elapsed),
+            mono + elapsed as u64,
+        )
+        .unwrap();
+
+    assert_text(&app, "00:24:00");
+    click_text(&mut app, "+ Add timer");
+    let other = timer_ids(&app)[1].clone();
+    click_id(&mut app, &format!("timer-row-{other}"));
+    assert_eq!(app.focused_timer().unwrap().elapsed_ms, 0);
+    assert_text(&app, "0.4 h");
+    assert_eq!(bounds_for(&app, "active-panel"), card);
+    assert_eq!(bounds_for(&app, "primary-action"), action);
+}
+
+#[test]
 fn live_aggregate_report_is_a_refreshable_snapshot_and_preserves_pending_verification() {
     let (_db, mut app) = hubstaff_app("aggregate-report-unverified");
     let id = timer_ids(&app)[0].clone();
     start_hubstaff_timer(&mut app, &id);
     let source = engine(&app).session().id.clone();
-    let _ = app.update(Message::NotesChanged("Current timer notes".into()));
+    paste_notes(&mut app, "Current timer notes");
     report_hubstaff(&mut app, None, Err(ProviderError("CLI timeout".into())));
     let _ = app.update(Message::OpenReport(source.clone()));
     assert!(app.report.as_ref().unwrap().unverified);
@@ -2575,7 +2867,7 @@ fn history_is_a_read_only_record() {
     let db = TempDb::new("record");
     let mut app = App::at_path(db.0.clone());
     let _ = app.update(Message::NameChanged("Review".into()));
-    let _ = app.update(Message::NotesChanged("queue 7".into()));
+    paste_notes(&mut app, "queue 7");
     click_text(&mut app, "Start");
     let saved_id = app.selected_id.clone().expect("started timer is selected");
     click_text(&mut app, "End session");
@@ -2605,7 +2897,7 @@ fn history_is_a_read_only_record() {
     assert_text(&app, "queue 7");
     assert!(!app.selected_log.is_empty());
     let _ = app.update(Message::NameChanged("Rewritten".into()));
-    let _ = app.update(Message::NotesChanged("Rewritten".into()));
+    paste_notes(&mut app, "Rewritten");
     let stored = engine(&app).task(&saved_id).unwrap().unwrap();
     assert_eq!(
         (stored.name.as_str(), stored.notes.as_str()),
@@ -2686,8 +2978,8 @@ fn details_autosave_for_unstarted_running_and_ended_timers() {
     assert!(engine(&app).history().unwrap().is_empty());
     assert_text(&app, "Batch review");
     let _ = app.update(Message::Start(id.clone()));
-    let _ = app.update(Message::NotesChanged("Remember this".into()));
-    let _ = app.update(Message::Pause);
+    paste_notes(&mut app, "Remember this");
+    let _ = app.update(Message::Pause(None));
     assert_eq!(
         selected_events(&app).last().unwrap().kind,
         lbx_timer::EventKind::Pause
@@ -2701,14 +2993,14 @@ fn details_autosave_for_unstarted_running_and_ended_timers() {
     let next = timer_ids(&app)[0].clone();
     assert_eq!(app.selected_id.as_deref(), Some(next.as_str()));
     assert_eq!(app.focused_id.as_deref(), Some(next.as_str()));
-    assert!(app.name.is_empty() && app.notes.is_empty());
+    assert!(app.name.is_empty() && app.notes.text().is_empty());
     assert!(selected_events(&app).is_empty() && app.selected_log.is_empty());
     assert!(app.notice.is_none() && app.error_message.is_none());
 
     // The ended timer is part of the record: viewable, no longer editable.
     let _ = app.update(Message::SelectTask(id.clone()));
     assert_eq!(app.name, "Batch review");
-    assert_eq!(app.notes, "Remember this");
+    assert_eq!(app.notes.text(), "Remember this");
     assert_eq!(
         selected_events(&app).last().unwrap().cause,
         Some(EventCause::EndSession)
@@ -2718,6 +3010,41 @@ fn details_autosave_for_unstarted_running_and_ended_timers() {
     drop(app);
     let data = AppData::open(&db.0).unwrap();
     assert_eq!(data.task(&id).unwrap().unwrap().name, "Batch review");
+}
+
+#[test]
+fn notes_keep_blank_lines_when_a_session_is_reopened_and_resumed() {
+    let db = TempDb::new("multiline-notes");
+    let mut app = App::at_path(db.0.clone());
+    click_text(&mut app, "Details");
+    let messages = {
+        let mut ui = iced_test::Simulator::with_size(Default::default(), TALL, app.view());
+        ui.click(iced_test::selector::id("task-notes")).unwrap();
+        let enter = iced::keyboard::key::Named::Enter;
+        let _ = ui.typewrite("First line");
+        let _ = ui.tap_key(enter);
+        let _ = ui.tap_key(enter);
+        let _ = ui.typewrite("Second line");
+        let _ = ui.tap_key(enter);
+        ui.into_messages().collect::<Vec<_>>()
+    };
+    deliver(&mut app, messages);
+    let expected = "First line\n\nSecond line\n";
+    assert_eq!(app.notes.text(), expected);
+
+    click_text(&mut app, "Start");
+    let id = app.selected_id.clone().unwrap();
+    let session = engine(&app).session().id.clone();
+    click_text(&mut app, "End session");
+    drop(app);
+
+    let mut app = App::at_path(db.0.clone());
+    assert_eq!(engine(&app).task(&id).unwrap().unwrap().notes, expected);
+    click_text(&mut app, "History");
+    click_id(&mut app, &format!("history-row-{session}"));
+    click_id(&mut app, &format!("resume-session-{session}"));
+    assert_eq!(app.notes.text(), expected);
+    assert_eq!(app.notes.line_count(), 4);
 }
 
 /// Click the Name field and type, all in one simulator session so the
@@ -2837,7 +3164,7 @@ fn wide_windows_use_two_centered_panes() {
         .find(|summary| summary.id() == engine(&app).session().id)
         .expect("current session in history");
     assert_eq!(current.total_ms(), live, "history lags the running timer");
-    let _ = app.update(Message::Pause);
+    let _ = app.update(Message::Pause(None));
 
     // Very wide windows center the content instead of stretching it.
     let huge = (2400.0, 900.0);
@@ -2987,6 +3314,36 @@ fn resumed_timer_set_shows_combined_total_without_moving_rows_or_double_counting
 }
 
 #[test]
+fn details_moves_a_history_timer_into_a_new_session_after_confirmation() {
+    let db = TempDb::new("move-timer-details");
+    let (source, [moved, ..]) = seed_linked_session(&db.0);
+    let mut app = App::at_path(db.0.clone());
+    let action = "Move timer to its own session";
+    let clock = bounds_for(&app, "active-panel");
+
+    click_text(&mut app, "Details");
+    click_text(&mut app, "History");
+    click_id(&mut app, &format!("history-row-{source}"));
+    click_id(&mut app, &format!("history-task-{moved}"));
+    click_text(&mut app, action);
+    click_text(&mut app, "Cancel");
+    assert_eq!(
+        engine(&app).task(&moved).unwrap().unwrap().session_id,
+        source
+    );
+
+    click_text(&mut app, action);
+    click_text(&mut app, "Move timer");
+    let destination = engine(&app).task(&moved).unwrap().unwrap().session_id;
+    assert_ne!(destination, source);
+    assert_eq!(app.history_session(&destination).unwrap().tasks.len(), 1);
+    assert_eq!(app.history_session(&source).unwrap().tasks.len(), 2);
+    assert_eq!(app.selected_id.as_deref(), Some(moved.as_str()));
+    assert!(!has_text(&app, action));
+    assert_eq!(bounds_for(&app, "active-panel"), clock);
+}
+
+#[test]
 fn resuming_a_session_continues_its_timers_and_links_the_sessions() {
     let db = TempDb::new("load");
     let (source, [review, ..]) = seed_linked_session(&db.0);
@@ -3008,9 +3365,11 @@ fn resuming_a_session_continues_its_timers_and_links_the_sessions() {
     assert_eq!(app.focused_id.as_deref(), Some(first.as_str()));
     assert_eq!(app.name, "Review");
 
-    // The running total is visible without replacing this session's time.
-    assert_text(&app, "IDLE · 00:07:00 in total");
-    assert_text(&app, "00:07:00 total");
+    assert_text(&app, "IDLE · This session 00:00:00");
+    assert_text(&app, "00:07:00");
+    assert_text(&app, "0.18 h");
+    assert_text(&app, "00:07:00 total · 0.12 h");
+    assert_text(&app, "00:03:00 total · 0.05 h");
     assert_text(&app, "00:00:00");
     click_text(&mut app, "Details");
     assert_eq!(

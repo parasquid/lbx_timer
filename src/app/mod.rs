@@ -1,6 +1,7 @@
 //! Application state and update logic. Views live in [`view`]; pure text
 //! formatting in [`format`]; sizes and styles in [`metrics`] and [`style`].
 
+mod diagnostics;
 mod format;
 mod metrics;
 mod style;
@@ -10,6 +11,7 @@ mod view;
 
 use crate::app::metrics::*;
 use chrono::{DateTime, Utc};
+use iced::widget::text_editor;
 use iced::{time, Subscription, Task as IcedTask};
 use lbx_timer::breakdown::Segment;
 use lbx_timer::provider::{
@@ -24,6 +26,22 @@ use lbx_timer::{
 };
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
+
+// A Wayland size request can complete synchronously. iced 0.14 ignores the
+// returned size, leaving its drawing and input viewport at the old dimensions.
+fn replace_window(
+    previous: iced::window::Id,
+    size: iced::Size,
+    maximized: bool,
+) -> (iced::window::Id, IcedTask<Message>) {
+    let (next, opened) = iced::window::open(iced::window::Settings {
+        size,
+        maximized,
+        exit_on_close_request: false,
+        ..Default::default()
+    });
+    (next, opened.then(move |_| iced::window::close(previous)))
+}
 
 /// Run the desktop app.
 pub fn run() -> iced::Result {
@@ -51,10 +69,15 @@ enum Message {
         result: Result<HubstaffSnapshot, ProviderError>,
     },
     CloseRequested(iced::window::Id),
+    ToggleMiniMode,
+    ExitMiniMode,
+    ToggleMiniTimerPicker,
+    MiniWindowReady(iced::window::Id, iced::Size, bool),
     /// Start or resume a timer, pausing the one that is running.
     Start(String),
     /// Pause the running timer.
-    Pause,
+    Pause(Option<String>),
+    SetParallel(bool),
     EndSession,
     AddTimer,
     RemoveTimer(String),
@@ -69,13 +92,16 @@ enum Message {
     ResumeSession(String),
     ConfirmResume(LoadMode),
     CancelResume,
+    RequestTimerMove(String),
+    ConfirmTimerMove,
+    CancelTimerMove,
     OpenReport(String),
     RefreshReport,
     CloseReport,
     CopyReport,
     ToggleReportRecordings,
     NameChanged(String),
-    NotesChanged(String),
+    NotesEdited(text_editor::Action),
     SaveDetails,
     ToggleDetails,
     ToggleHistory,
@@ -85,6 +111,7 @@ enum Message {
 struct App {
     engine: Option<TimerEngine>,
     startup_error: Option<String>,
+    diagnostics: Option<diagnostics::Diagnostics>,
     error_message: Option<String>,
     notice: Option<String>,
     history: Vec<SessionSummary>,
@@ -100,17 +127,21 @@ struct App {
     /// Time of each piece of work across sessions, keyed by series.
     series_totals: HashMap<String, SeriesTotal>,
     name: String,
-    notes: String,
+    notes: text_editor::Content,
+    mini_mode: bool,
+    mini_picker_open: bool,
+    full_window: Option<(iced::window::Id, iced::Size, bool)>,
     details_expanded: bool,
     history_expanded: bool,
     /// Session waiting for the user to choose how to resume it.
     pending_resume: Option<String>,
+    pending_timer_move: Option<String>,
     report: Option<ReportState>,
     monotonic_start: Instant,
     observer_config: ObserverConfig,
     hubstaff_status: Option<HubstaffStatus>,
     hubstaff_last_success: Option<Instant>,
-    hubstaff_verified_checkpoint: Option<(String, DateTime<Utc>, i64)>,
+    hubstaff_verified_checkpoints: Vec<(String, DateTime<Utc>, i64)>,
     time_verifications: Vec<TimeVerification>,
     verification_check_pending: bool,
     verification_last_check: Option<Instant>,
@@ -135,7 +166,7 @@ struct App {
 #[derive(Debug, Clone)]
 struct HubstaffResumeCandidate {
     session_id: String,
-    timer_id: String,
+    timer_ids: Vec<String>,
 }
 
 struct ReportState {
@@ -149,14 +180,29 @@ struct ReportState {
 #[derive(Debug, Clone)]
 struct HubstaffResumeTarget {
     session_id: String,
-    timer_id: String,
+    timer_ids: Vec<String>,
     armed_after_poll_id: u64,
+    reason: &'static str,
 }
 
 impl App {
     pub(crate) fn new() -> Self {
         let config = provider::discover(DiscoveryEnv::from_process());
-        Self::at_path_with_observer(database_path_from_args(), config)
+        let path = database_path_from_args();
+        let mut app = Self::at_path_with_observer(path.clone(), config);
+        app.diagnostics = Some(diagnostics::Diagnostics::beside_database(path));
+        let observer = match &app.observer_config {
+            ObserverConfig::Hubstaff(_) => "cli",
+            ObserverConfig::Unavailable(_) => "unavailable",
+            ObserverConfig::Standalone => "standalone",
+        };
+        app.diagnose(format_args!(
+            "boot version={} observer={observer} startup_armed={} database_ready={}",
+            env!("CARGO_PKG_VERSION"),
+            app.hubstaff_startup_follow.is_some(),
+            app.engine.is_some(),
+        ));
+        app
     }
 
     #[cfg(test)]
@@ -178,6 +224,7 @@ impl App {
         let mut app = Self {
             engine: None,
             startup_error: None,
+            diagnostics: None,
             error_message: None,
             notice: None,
             history: Vec::new(),
@@ -188,16 +235,20 @@ impl App {
             selected_log: Vec::new(),
             series_totals: HashMap::new(),
             name: String::new(),
-            notes: String::new(),
+            notes: text_editor::Content::new(),
+            mini_mode: false,
+            mini_picker_open: false,
+            full_window: None,
             details_expanded: false,
             history_expanded: false,
             pending_resume: None,
+            pending_timer_move: None,
             report: None,
             monotonic_start: Instant::now(),
             observer_config,
             hubstaff_status,
             hubstaff_last_success: None,
-            hubstaff_verified_checkpoint: None,
+            hubstaff_verified_checkpoints: Vec::new(),
             time_verifications: Vec::new(),
             verification_check_pending: false,
             verification_last_check: None,
@@ -238,6 +289,14 @@ impl App {
             }
         }
         app
+    }
+
+    fn diagnose(&self, message: std::fmt::Arguments<'_>) {
+        if let Some(log) = &self.diagnostics {
+            if let Err(error) = log.record(message) {
+                eprintln!("Could not write LBX Hubstaff diagnostics: {error}");
+            }
+        }
     }
 
     pub(crate) fn mono_ms(&self) -> u64 {
@@ -329,7 +388,7 @@ impl App {
     pub(crate) fn load_selected(&mut self) {
         let Some(id) = self.selected_id.clone() else {
             self.name.clear();
-            self.notes.clear();
+            self.notes = text_editor::Content::new();
             return;
         };
         let Some(engine) = self.engine.as_ref() else {
@@ -337,10 +396,10 @@ impl App {
         };
         if let Some(timer) = engine.timer(&id) {
             self.name = timer.name.clone();
-            self.notes = timer.notes.clone();
+            self.notes = text_editor::Content::with_text(&timer.notes);
         } else if let Ok(Some(task)) = engine.task(&id) {
             self.name = task.name.clone();
-            self.notes = task.notes.clone();
+            self.notes = text_editor::Content::with_text(&task.notes);
         }
     }
 
@@ -382,7 +441,7 @@ impl App {
         if engine.timer(&task_id).is_none() {
             return true;
         }
-        match engine.update_name_notes(&task_id, &self.name, &self.notes) {
+        match engine.update_name_notes(&task_id, &self.name, &self.notes.text()) {
             Ok(()) => {
                 self.error_message = None;
                 true
@@ -443,8 +502,9 @@ impl App {
     /// Show the current session's first timer, with nothing left over from
     /// what was shown before: used after the session changes.
     pub(crate) fn reset_to_current_session(&mut self) {
-        self.cancel_local_hubstaff_automation();
+        self.cancel_local_hubstaff_automation("session_reset");
         self.pending_resume = None;
+        self.pending_timer_move = None;
         self.notice = None;
         if let Some(engine) = self.engine.as_mut() {
             engine.clear_notice();
@@ -464,7 +524,7 @@ impl App {
 
     pub(crate) fn load_into_session(&mut self, session_id: String, mode: LoadMode) {
         self.cancel_pending_start();
-        self.cancel_local_hubstaff_automation();
+        self.cancel_local_hubstaff_automation("load_session");
         if !self.flush_pending_hubstaff_pause() {
             return;
         }
@@ -480,6 +540,7 @@ impl App {
             self.reset_to_current_session();
             if let Some(id) = loaded.first() {
                 self.focus(id.clone());
+                self.arm_hubstaff_selected_target(id, "session_restore");
             }
         }
         self.refresh_history();
@@ -509,6 +570,16 @@ impl App {
         }
     }
 
+    pub(crate) fn can_move_timer(&self, id: &str) -> bool {
+        self.history.iter().any(|summary| {
+            summary.tasks.len() > 1
+                && summary
+                    .tasks
+                    .iter()
+                    .any(|task| task.id == id && task.state != lbx_timer::TaskState::Running)
+        })
+    }
+
     /// Whether Details edits the selected timer: only timers of the current
     /// session can be changed. Past timers are shown read-only.
     pub(crate) fn details_editable(&self) -> bool {
@@ -519,6 +590,12 @@ impl App {
 
     pub(crate) fn hubstaff_status(&self) -> Option<&HubstaffStatus> {
         self.hubstaff_status.as_ref()
+    }
+
+    fn parallel_timers(&self) -> bool {
+        self.engine
+            .as_ref()
+            .is_some_and(|engine| engine.session().parallel)
     }
 
     pub(crate) fn can_start_timer(&self) -> bool {
@@ -565,6 +642,12 @@ impl App {
         }
         let request_id = self.hubstaff_poll_id;
         let check_readiness = !self.hubstaff_ready;
+        if check_readiness || start_intent.is_some() || self.hubstaff_startup_follow.is_some() {
+            self.diagnose(format_args!(
+                "poll_begin request={request_id} check_readiness={check_readiness} manual_intent={start_intent:?} startup_armed={}",
+                self.hubstaff_startup_follow.is_some(),
+            ));
+        }
         IcedTask::perform(
             async move {
                 if check_readiness {
@@ -623,6 +706,37 @@ impl App {
             self.verification_last_check = None;
         }
         let approved_tracking = result.as_ref().is_ok_and(|snapshot| snapshot.tracking);
+        let duration_ms = self
+            .hubstaff_last_poll_started
+            .map(|at| at.elapsed().as_millis());
+        match &result {
+            Ok(snapshot)
+                if !self.hubstaff_ready
+                    || self.hubstaff_startup_follow.is_some()
+                    || start_intent.is_some()
+                    || approved_tracking
+                        != matches!(
+                            self.hubstaff_status,
+                            Some(HubstaffStatus::Tracking { .. })
+                        ) =>
+            {
+                self.diagnose(format_args!(
+                    "poll_result request={request_id} duration_ms={duration_ms:?} tracking={} manual_intent={start_intent:?} startup_armed={}",
+                    snapshot.tracking,
+                    self.hubstaff_startup_follow.is_some(),
+                ));
+            }
+            Err(error) => {
+                let failures = self.hubstaff_poll_failures.saturating_add(1);
+                self.diagnose(format_args!(
+                    "poll_result request={request_id} duration_ms={duration_ms:?} error={:?} failures={failures} retry_ms={} manual_intent={start_intent:?} startup_armed={}",
+                    error.0,
+                    provider::retry_delay(failures).as_millis(),
+                    self.hubstaff_startup_follow.is_some(),
+                ));
+            }
+            Ok(_) => {}
+        }
         let pause_reason = match result {
             Ok(snapshot) => {
                 self.hubstaff_ready = true;
@@ -638,7 +752,9 @@ impl App {
                     self.hubstaff_status = Some(HubstaffStatus::Stopped {
                         project: snapshot.project,
                     });
-                    if start_intent.is_none() && self.pending_start.is_none() {
+                    if (start_intent.is_none() && self.pending_start.is_none())
+                        || self.parallel_timers()
+                    {
                         self.remember_hubstaff_resume_candidate();
                     }
                     Some("Hubstaff reported tracking stopped.".to_owned())
@@ -667,13 +783,13 @@ impl App {
             if approved_tracking && !self.hubstaff_pause_retry {
                 let (now, mono) = self.now_and_mono();
                 if let Some(engine) = self.engine.as_mut() {
-                    match engine.verified_checkpoint(now, mono) {
-                        Ok(checkpoint) => self.hubstaff_verified_checkpoint = checkpoint,
+                    match engine.verified_checkpoints(now, mono) {
+                        Ok(checkpoints) => self.hubstaff_verified_checkpoints = checkpoints,
                         Err(error) => self.set_error(error),
                     }
                 }
             } else {
-                self.hubstaff_verified_checkpoint = None;
+                self.hubstaff_verified_checkpoints.clear();
             }
         }
 
@@ -686,7 +802,12 @@ impl App {
                 if let Some((timer_id, _)) = self.pending_start.take() {
                     if self.in_current_session(&timer_id) {
                         let id = timer_id.clone();
-                        if self.run(move |engine, now, mono| engine.start(&id, now, mono)) {
+                        let started =
+                            self.run(move |engine, now, mono| engine.start(&id, now, mono));
+                        self.diagnose(format_args!(
+                            "manual_start_result request={request_id} timer={timer_id} started={started}"
+                        ));
+                        if started {
                             self.focus(timer_id);
                             self.refresh_history();
                         }
@@ -708,14 +829,24 @@ impl App {
             self.resume_hubstaff_target(request_id);
         }
         if approved_tracking {
-            if let Some(timer) = self.engine.as_ref().and_then(|engine| engine.running()) {
-                if self
-                    .hubstaff_verified_checkpoint
-                    .as_ref()
-                    .is_none_or(|(id, _, _)| *id != timer.id)
-                {
-                    self.hubstaff_verified_checkpoint =
-                        Some((timer.id.clone(), Utc::now(), timer.raw_elapsed_ms()));
+            if let Some(engine) = &self.engine {
+                self.hubstaff_verified_checkpoints.retain(|(id, _, _)| {
+                    engine
+                        .timer(id)
+                        .is_some_and(|timer| timer.state == TimerState::Running)
+                });
+                for timer in engine.running_timers() {
+                    if !self
+                        .hubstaff_verified_checkpoints
+                        .iter()
+                        .any(|(id, _, _)| id == &timer.id)
+                    {
+                        self.hubstaff_verified_checkpoints.push((
+                            timer.id.clone(),
+                            Utc::now(),
+                            timer.raw_elapsed_ms(),
+                        ));
+                    }
                 }
             }
         }
@@ -730,8 +861,8 @@ impl App {
         }
         let (now, mono) = self.now_and_mono();
         if let Some(engine) = self.engine.as_mut() {
-            if let Err(error) = engine.mark_time_unverified(
-                self.hubstaff_verified_checkpoint.as_ref(),
+            if let Err(error) = engine.mark_timers_unverified(
+                &self.hubstaff_verified_checkpoints,
                 reason,
                 now,
                 mono,
@@ -802,9 +933,29 @@ impl App {
         self.hubstaff_resume_target = None;
     }
 
-    fn cancel_local_hubstaff_automation(&mut self) {
+    fn cancel_local_hubstaff_automation(&mut self, action: &str) {
+        if self.hubstaff_resume_target.is_some() || self.hubstaff_resume_candidate.is_some() {
+            self.diagnose(format_args!("resume_cancelled action={action}"));
+        }
         self.cancel_hubstaff_auto_resume();
-        self.hubstaff_startup_follow = None;
+        if self.hubstaff_startup_follow.take().is_some() {
+            self.diagnose(format_args!("startup_cancelled action={action}"));
+        }
+    }
+
+    fn disarm_hubstaff_timer(&mut self, id: &str) {
+        if let Some(candidate) = &mut self.hubstaff_resume_candidate {
+            candidate.timer_ids.retain(|timer| timer != id);
+            if candidate.timer_ids.is_empty() {
+                self.hubstaff_resume_candidate = None;
+            }
+        }
+        if let Some(target) = &mut self.hubstaff_resume_target {
+            target.timer_ids.retain(|timer| timer != id);
+            if target.timer_ids.is_empty() {
+                self.hubstaff_resume_target = None;
+            }
+        }
     }
 
     fn remember_hubstaff_resume_candidate(&mut self) {
@@ -817,45 +968,63 @@ impl App {
         let Some(engine) = self.engine.as_ref() else {
             return;
         };
-        let Some(timer) = engine.running() else {
-            return;
-        };
-        self.hubstaff_resume_candidate = Some(HubstaffResumeCandidate {
-            session_id: engine.session().id.clone(),
-            timer_id: timer.id.clone(),
-        });
+        let timer_ids: Vec<_> = engine
+            .running_timers()
+            .map(|timer| timer.id.clone())
+            .collect();
+        if !timer_ids.is_empty() {
+            self.hubstaff_resume_candidate = Some(HubstaffResumeCandidate {
+                session_id: engine.session().id.clone(),
+                timer_ids,
+            });
+        }
     }
 
     fn arm_hubstaff_resume_candidate(&mut self) {
         let Some(candidate) = self.hubstaff_resume_candidate.take() else {
             return;
         };
-        let is_paused_in_session = self.engine.as_ref().is_some_and(|engine| {
-            engine.session().id == candidate.session_id
-                && engine
-                    .timer(&candidate.timer_id)
-                    .is_some_and(|timer| timer.state == TimerState::Paused)
-        });
-        if is_paused_in_session {
-            // The engine can detect system sleep while saving this pause.
-            // Sleep needs local confirmation, even if Hubstaff also went stale.
-            let events = match self.engine.as_ref().unwrap().events(&candidate.timer_id) {
-                Ok(events) => events,
+        let Some(engine) = self
+            .engine
+            .as_ref()
+            .filter(|engine| engine.session().id == candidate.session_id)
+        else {
+            return;
+        };
+        let mut timer_ids = Vec::new();
+        for id in candidate.timer_ids {
+            // A sleep pause still requires a manual resume.
+            if !engine
+                .timer(&id)
+                .is_some_and(|timer| timer.state == TimerState::Paused)
+            {
+                continue;
+            }
+            match engine.events(&id) {
+                Ok(events)
+                    if events
+                        .last()
+                        .is_some_and(|event| event.kind == lbx_timer::EventKind::Pause) =>
+                {
+                    timer_ids.push(id);
+                }
+                Ok(_) => {}
                 Err(error) => {
                     self.set_error(error);
                     return;
                 }
-            };
-            if !events
-                .last()
-                .is_some_and(|event| event.kind == lbx_timer::EventKind::Pause)
-            {
-                return;
             }
+        }
+        if !timer_ids.is_empty() {
+            self.diagnose(format_args!(
+                "resume_armed source=automatic_pause timers={timer_ids:?} after_request={}",
+                self.hubstaff_poll_id,
+            ));
             self.hubstaff_resume_target = Some(HubstaffResumeTarget {
                 session_id: candidate.session_id,
-                timer_id: candidate.timer_id,
+                timer_ids,
                 armed_after_poll_id: self.hubstaff_poll_id,
+                reason: "Triggered by Hubstaff: tracking confirmed after an automatic pause.",
             });
         }
     }
@@ -871,31 +1040,40 @@ impl App {
         let Some(target) = self.hubstaff_resume_target.take() else {
             return;
         };
-        let is_resumable_in_session = self.engine.as_ref().is_some_and(|engine| {
-            engine.session().id == target.session_id
-                && engine.timer(&target.timer_id).is_some_and(|timer| {
-                    matches!(timer.state, TimerState::Paused | TimerState::Unstarted)
-                })
-        });
-        if !is_resumable_in_session {
-            return;
+        let preserve_focus = target.timer_ids.len() > 1;
+        let mut failure = None;
+        for timer_id in target.timer_ids {
+            let is_resumable = self.engine.as_ref().is_some_and(|engine| {
+                engine.session().id == target.session_id
+                    && engine.timer(&timer_id).is_some_and(|timer| {
+                        matches!(timer.state, TimerState::Paused | TimerState::Unstarted)
+                    })
+            });
+            if !is_resumable {
+                self.diagnose(format_args!(
+                    "resume_skipped request={request_id} timer={timer_id} reason=target_no_longer_resumable"
+                ));
+                continue;
+            }
+            let started = self.run(|engine, now, mono| {
+                engine.start_with_reason(&timer_id, now, mono, target.reason)
+            });
+            self.diagnose(format_args!(
+                "resume_result request={request_id} timer={timer_id} started={started} error={:?}",
+                self.error_message,
+            ));
+            if !started {
+                failure = self.error_message.clone();
+            } else if !preserve_focus {
+                self.focus(timer_id);
+            }
         }
-        let timer_id = target.timer_id;
-        let id = timer_id.clone();
-        if self.run(move |engine, now, mono| {
-            engine.start_with_reason(
-                &id,
-                now,
-                mono,
-                "Triggered by Hubstaff: tracking confirmed after an automatic pause.",
-            )
-        }) {
-            self.focus(timer_id);
-            self.refresh_history();
+        if let Some(error) = failure {
+            self.error_message = Some(error);
         }
     }
 
-    fn arm_hubstaff_selected_target(&mut self, timer_id: &str) {
+    fn arm_hubstaff_selected_target(&mut self, timer_id: &str, source: &str) {
         let is_fresh_stopped = matches!(
             self.hubstaff_status.as_ref(),
             Some(HubstaffStatus::Stopped { .. })
@@ -914,10 +1092,16 @@ impl App {
         else {
             return;
         };
+        self.diagnose(format_args!(
+            "resume_armed source={source} timer={timer_id} after_request={}",
+            self.hubstaff_poll_id,
+        ));
         self.hubstaff_resume_target = Some(HubstaffResumeTarget {
             session_id: engine.session().id.clone(),
-            timer_id: timer.id.clone(),
+            timer_ids: vec![timer.id.clone()],
             armed_after_poll_id: self.hubstaff_poll_id,
+            reason:
+                "Triggered by Hubstaff: tracking confirmed after choosing this timer while stopped.",
         });
     }
 
@@ -926,6 +1110,11 @@ impl App {
             return;
         };
         if !self.can_start_timer() {
+            self.diagnose(format_args!(
+                "startup_deferred pause_retry={} manual_pending={}",
+                self.hubstaff_pause_retry,
+                self.pending_start.is_some(),
+            ));
             self.hubstaff_startup_follow = Some(session_id);
             return;
         }
@@ -934,6 +1123,7 @@ impl App {
             .as_ref()
             .is_some_and(|engine| engine.session().id == session_id)
         {
+            self.diagnose(format_args!("startup_skipped reason=session_changed"));
             return;
         }
         let Some(timer_id) = self
@@ -941,17 +1131,26 @@ impl App {
             .filter(|timer| timer.state == TimerState::Unstarted)
             .map(|timer| timer.id.clone())
         else {
+            self.diagnose(format_args!(
+                "startup_skipped reason=no_unstarted_timer focused_state={:?}",
+                self.focused_timer().map(|timer| timer.state),
+            ));
             return;
         };
         let id = timer_id.clone();
-        if self.run(move |engine, now, mono| {
+        let started = self.run(move |engine, now, mono| {
             engine.start_with_reason(
                 &id,
                 now,
                 mono,
                 "Triggered by Hubstaff: tracking confirmed at launch.",
             )
-        }) {
+        });
+        self.diagnose(format_args!(
+            "startup_result session={session_id} timer={timer_id} started={started} error={:?}",
+            self.error_message,
+        ));
+        if started {
             self.focus(timer_id);
             self.refresh_history();
         }
@@ -985,9 +1184,9 @@ impl App {
             .as_ref()
             .expect("Hubstaff pause boundary is set");
         let details = self.hubstaff_pause_reason.clone().unwrap_or_default();
-        if self.run(|engine, _, _| {
-            engine.pause_with_reason(detected_at, detected_mono, Some(&details))
-        }) {
+        if self
+            .run(|engine, _, _| engine.pause_all_with_reason(detected_at, detected_mono, &details))
+        {
             self.hubstaff_pause_retry = false;
             self.hubstaff_pause_reason = None;
             self.hubstaff_pause_boundary = None;
@@ -1020,6 +1219,7 @@ impl App {
         }
         self.hubstaff_last_success = None;
         self.hubstaff_ready = false;
+        self.diagnose(format_args!("status_expired"));
         let reason = "Hubstaff status is stale.".to_owned();
         self.hubstaff_status = Some(HubstaffStatus::Unavailable {
             reason: reason.clone(),
@@ -1030,9 +1230,33 @@ impl App {
 
     pub(crate) fn update(&mut self, message: Message) -> IcedTask<Message> {
         match message {
+            Message::ToggleMiniMode => {
+                self.mini_mode = true;
+                return iced::window::oldest().and_then(|id| {
+                    iced::window::size(id).then(move |size| {
+                        iced::window::is_maximized(id)
+                            .map(move |maximized| Message::MiniWindowReady(id, size, maximized))
+                    })
+                });
+            }
+            Message::ToggleMiniTimerPicker => self.mini_picker_open = !self.mini_picker_open,
+            Message::ExitMiniMode => {
+                self.mini_mode = false;
+                self.mini_picker_open = false;
+                if let Some((id, size, maximized)) = self.full_window.take() {
+                    return replace_window(id, size, maximized).1;
+                }
+            }
+            Message::MiniWindowReady(id, size, maximized) => {
+                if self.mini_mode {
+                    let (mini, switch) = replace_window(id, MINI_WINDOW_SIZE.into(), false);
+                    self.full_window = Some((mini, size, maximized));
+                    return switch;
+                }
+            }
             Message::CloseRequested(id) => {
                 self.cancel_pending_start();
-                self.cancel_local_hubstaff_automation();
+                self.cancel_local_hubstaff_automation("window_close");
                 if !self.flush_pending_hubstaff_pause() {
                     return IcedTask::none();
                 }
@@ -1068,7 +1292,8 @@ impl App {
                 return self.handle_hubstaff_poll(request_id, start_intent, result);
             }
             Message::Start(timer_id) => {
-                self.cancel_local_hubstaff_automation();
+                self.diagnose(format_args!("manual_start_requested timer={timer_id}"));
+                self.cancel_local_hubstaff_automation("manual_start");
                 if !self.save_details() {
                     return IcedTask::none();
                 }
@@ -1090,18 +1315,45 @@ impl App {
                 }
                 self.refresh_history();
             }
-            Message::Pause => {
-                self.cancel_pending_start();
-                self.cancel_local_hubstaff_automation();
+            Message::SetParallel(parallel) => {
+                if self.run(|engine, _, _| engine.set_parallel(parallel)) {
+                    if !parallel
+                        && self
+                            .hubstaff_resume_target
+                            .as_ref()
+                            .is_some_and(|target| target.timer_ids.len() > 1)
+                    {
+                        self.cancel_hubstaff_auto_resume();
+                    }
+                    self.refresh_history();
+                }
+            }
+            Message::Pause(timer_id) => {
+                if let Some(id) = timer_id.as_deref().filter(|_| self.parallel_timers()) {
+                    if self
+                        .pending_start
+                        .as_ref()
+                        .is_some_and(|(pending, _)| pending == id)
+                    {
+                        self.cancel_pending_start();
+                    }
+                    self.disarm_hubstaff_timer(id);
+                } else {
+                    self.cancel_pending_start();
+                    self.cancel_local_hubstaff_automation("pause");
+                }
                 if !self.flush_pending_hubstaff_pause() {
                     return IcedTask::none();
                 }
-                self.run(|engine, now, mono| engine.pause(now, mono));
+                self.run(|engine, now, mono| match &timer_id {
+                    Some(id) => engine.pause_timer(id, now, mono),
+                    None => engine.pause(now, mono),
+                });
                 self.refresh_history();
             }
             Message::EndSession => {
                 self.cancel_pending_start();
-                self.cancel_local_hubstaff_automation();
+                self.cancel_local_hubstaff_automation("end_session");
                 if !self.flush_pending_hubstaff_pause() {
                     return IcedTask::none();
                 }
@@ -1123,7 +1375,7 @@ impl App {
                 }
             }
             Message::RemoveTimer(timer_id) => {
-                self.cancel_local_hubstaff_automation();
+                self.cancel_local_hubstaff_automation("remove_timer");
                 if self.pending_start.is_some() {
                     self.cancel_pending_start();
                 }
@@ -1148,20 +1400,30 @@ impl App {
                 }
             }
             Message::FocusTimer(timer_id) => {
-                self.cancel_pending_start();
-                self.cancel_local_hubstaff_automation();
+                self.mini_picker_open = false;
+                if !self.parallel_timers() {
+                    self.cancel_pending_start();
+                    self.cancel_local_hubstaff_automation("focus_timer");
+                }
                 if self.save_details() && self.in_current_session(&timer_id) {
                     self.focus(timer_id.clone());
-                    self.arm_hubstaff_selected_target(&timer_id);
+                    if !self.parallel_timers() {
+                        self.arm_hubstaff_selected_target(&timer_id, "selection");
+                    }
                 }
             }
             Message::SelectTask(task_id) => {
-                self.cancel_pending_start();
-                self.cancel_local_hubstaff_automation();
+                let in_session = self.in_current_session(&task_id);
+                if !in_session || !self.parallel_timers() {
+                    self.cancel_pending_start();
+                    self.cancel_local_hubstaff_automation("select_task");
+                }
                 if self.save_details() {
-                    if self.in_current_session(&task_id) {
+                    if in_session {
                         self.focus(task_id.clone());
-                        self.arm_hubstaff_selected_target(&task_id);
+                        if !self.parallel_timers() {
+                            self.arm_hubstaff_selected_target(&task_id, "selection");
+                        }
                     } else if self.history_task(&task_id).is_some() {
                         self.selected_id = Some(task_id);
                         self.load_selected();
@@ -1174,7 +1436,7 @@ impl App {
             }
             Message::ResumeSession(id) => {
                 self.cancel_pending_start();
-                self.cancel_local_hubstaff_automation();
+                self.cancel_local_hubstaff_automation("resume_session");
                 let has_time = self
                     .engine
                     .as_ref()
@@ -1188,7 +1450,7 @@ impl App {
             }
             Message::ConfirmResume(mode) => {
                 self.cancel_pending_start();
-                self.cancel_local_hubstaff_automation();
+                self.cancel_local_hubstaff_automation("confirm_resume");
                 if let Some(id) = self.pending_resume.take() {
                     self.load_into_session(id, mode);
                 }
@@ -1196,6 +1458,17 @@ impl App {
             Message::CancelResume => {
                 self.pending_resume = None;
             }
+            Message::RequestTimerMove(id) => {
+                if self.can_move_timer(&id) {
+                    self.pending_timer_move = Some(id);
+                }
+            }
+            Message::ConfirmTimerMove => {
+                if let Some(id) = self.pending_timer_move.take() {
+                    self.move_timer_to_own_session(id);
+                }
+            }
+            Message::CancelTimerMove => self.pending_timer_move = None,
             Message::OpenReport(source_id) => self.open_report(source_id, false),
             Message::RefreshReport => {
                 if let Some(report) = self.report.take() {
@@ -1220,7 +1493,13 @@ impl App {
                 self.refresh_history();
             }
             Message::NameChanged(value) => self.edit_details(|app| app.name = value),
-            Message::NotesChanged(value) => self.edit_details(|app| app.notes = value),
+            Message::NotesEdited(action) => {
+                if action.is_edit() {
+                    self.edit_details(|app| app.notes.perform(action));
+                } else if self.details_editable() {
+                    self.notes.perform(action);
+                }
+            }
             Message::SaveDetails => {
                 if self.save_details() {
                     self.load_selected();
@@ -1293,6 +1572,34 @@ impl App {
         }
     }
 
+    fn move_timer_to_own_session(&mut self, id: String) {
+        if !self.save_details() {
+            return;
+        }
+        let was_focused = self.focused_id.as_deref() == Some(id.as_str());
+        let mut destination = None;
+        if !self.run(|engine, _, _| {
+            destination = Some(engine.move_timer_to_own_session(&id)?);
+            Ok(())
+        }) {
+            return;
+        }
+        if self
+            .pending_start
+            .as_ref()
+            .is_some_and(|(timer, _)| timer == &id)
+        {
+            self.cancel_pending_start();
+        }
+        self.disarm_hubstaff_timer(&id);
+        if was_focused {
+            self.focused_id = self.focused_timer().map(|timer| timer.id.clone());
+        }
+        self.expanded_sessions.extend(destination);
+        self.refresh_history();
+        self.refresh_events();
+    }
+
     /// Apply an edit to the Details form and save it. Past timers are
     /// read-only, so edits to them are ignored.
     fn edit_details(&mut self, edit: impl FnOnce(&mut Self)) {
@@ -1311,8 +1618,21 @@ impl App {
         } else {
             Subscription::none()
         };
+        let exit_mini = if self.mini_mode {
+            iced::event::listen_with(|event, _, _| match event {
+                iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                    key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                    repeat: false,
+                    ..
+                }) => Some(Message::ExitMiniMode),
+                _ => None,
+            })
+        } else {
+            Subscription::none()
+        };
         Subscription::batch([
             tick,
+            exit_mini,
             iced::window::close_requests().map(Message::CloseRequested),
         ])
     }

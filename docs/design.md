@@ -12,6 +12,14 @@ that protect it.
   the window up to 640 px and stays centered beyond that. From 960 px on,
   Details and History move into a second pane beside the clock and timers and
   are always open there; the two panes grow up to 1280 px and stay centered.
+- **Mini mode**, in the Timers footer, opens a 360×310 native window organized
+  around one full-size clock. A timer picker lists the session's timers and
+  marks the ones that are running. The focused timer shows its cumulative clock
+  and decimal hours above one large Start, Pause, or Resume button. Hubstaff
+  status stays visible. The picker opens below the header, keeping **Full view**
+  available even in a short window. **Full view** or Escape restores the
+  previous window size or maximized state. Switching views preserves the active session, timer states,
+  selection, and Details and History disclosures.
 - In the single-column layout, Details and History are secondary. They are
   collapsed by default and open only from explicit disclosure controls. Ticks, Start, Pause, Resume, switching,
   End session, errors, and selection do not automatically expand or collapse
@@ -21,7 +29,8 @@ that protect it.
   launch and automatically starts the current timer on its first verified
   tracking response, including if Hubstaff was already running. Unnamed timers
   display as `Timer N`. Task
-  details are optional and consist of Name and Notes in the UI.
+  details are optional and consist of Name and multiline Notes in the UI.
+  Saved notes retain line breaks and blank lines in History and when resumed.
 - A session's timers behave as one radio group. Every row has its own square
   play/pause icon button (with a hover label: Start, Resume, or Pause), so any
   timer starts in one click and the running one pauses in the same step.
@@ -31,6 +40,14 @@ that protect it.
   the timer that will follow its next start; while tracking it is focus-only.
   The running row is
   green and the focused row blue. An unstarted extra timer offers × (remove).
+- **Parallel timers**, beside **Add timer**, lets each timer start and pause
+  independently. The clock card controls the focused timer. Switch back to one
+  timer at a time once at most one timer is running. The mode is saved with the
+  session and carried forward when it is resumed into an empty session. The
+  totals sum each timer's time, so overlapping time counts for each timer.
+  Hubstaff stops pause all running timers. Verified tracking resumes the timers
+  that Hubstaff paused. Focusing a timer in parallel mode preserves that set.
+  Closing LBX, ending the session, or a sleep pause saves every running timer.
 - New timers are always created unstarted. Ending or manually pausing never
   resumes another timer. Hubstaff restarting may resume only the timer it
   previously paused, subject to the cancellation rules below.
@@ -41,18 +58,18 @@ that protect it.
   dialogs are reset to the new session's first timer.
 - Actions are named by their effect, not their mechanism: **Resume session**
   (in an expanded History entry) continues that session's work; internally it
-  creates unstarted timers linked to that session's timers. Session clocks and
-  the primary **This session** total show time recorded in that session. When
+  creates unstarted timers linked to that session's timers. The main clock
+  shows the focused timer’s cumulative time across linked sessions. Timer rows
+  and the **This session** header total show time recorded in this session. When
   any current timer continues earlier work, the Timers header also shows
   **Across sessions**: the sum of the current timers' cumulative totals, with
   each continuation chain counted once and Hubstaff corrections applied.
   Sum the displayed whole-second values so the total agrees with the rows.
   Reserve the secondary line even for a fresh session so loading or ending a
   session never shifts the timer rows; four rows still fit at 480×720.
-  The running total of a
-  piece of work is secondary information: a small second line in the timer
-  row, a suffix on the clock card's state line, a line in Details, and a tag on
-  History entries. Resuming asks first only when the current session already
+  For a continued timer, the clock card's state line shows **This session**.
+  Cumulative time also appears in a small second line in the timer row, a line
+  in Details, and a tag on History entries. Resuming asks first only when the current session already
   has recorded time (add to it, end it first, or cancel).
 - Details shows an event log, not raw event kinds. Each line is a complete
   sentence naming the timer, the action, the other timer of a switch, and the
@@ -71,11 +88,13 @@ that protect it.
   Expanding it shows per-timer totals and shares, a proportional bar, and a
   timeline of switches and paused stretches. Colors tie each timer's list row,
   bar segment, and history row together.
-- History is a read-only record. It has no rename, edit, or delete controls,
-  and Details shows a past timer read-only (name, notes, totals, log). Only the
-  current session's timers are editable. Revising recorded time belongs in a
-  separate, explicitly destructive editing area (see `todo.md`), never in
-  History.
+- History shows saved names, notes, totals, and events as a read-only record.
+  Details lets users edit the current timer's name and notes. For a paused or
+  saved timer that shares a session with another recorded timer, Details offers
+  **Move timer to its own session** with confirmation. The move keeps the timer
+  ID, original name and number, notes, recorded time, events, verification, and
+  continuation links. The new session appears in History and can be resumed.
+  Revising recorded time belongs in a separate editing area (see `todo.md`).
 - Expanding a History entry offers **Report** for that session and its entire
   continuation group. The report is an overlay with a combined total and one
   row per continued piece of work, showing its latest name, combined time,
@@ -84,6 +103,13 @@ that protect it.
   earlier work. Keep distinct nonempty notes from all included timer records,
   deduplicating carried notes. Include current unstarted continuations and
   their unsaved-in-memory details without creating database records.
+- The report and copied text show the combined total and per-timer durations
+  in decimal hours rounded to the nearest hundredth, for example `6.4 h` for
+  6 hours and 24 minutes. The Timers header also shows decimal hours for
+  **Across sessions**, or for **This session** when there is no linked history.
+  Each timer row in Timers and expanded History shows decimal hours for that
+  timer's total, including linked sessions when present. The main clock and
+  Recording details use clock format.
 - Reports show a timestamped snapshot with **Copy report**, **Refresh**, and
   **Close**. Copy includes the same full notes, totals, and shares as the view.
   Local time continues while the report is open; Refresh updates the snapshot.
@@ -110,8 +136,10 @@ that protect it.
   while Hubstaff was stopped. That selection chooses the next Start/Resume
   target without counting time. While Hubstaff runs, row selection is focus-only.
   Explicit Pause, End session, close, Start/switch, session loading, removing
-  the target, or selecting History cancels it. A lost or stale connection
-  preserves it until a fresh tracking response permits recovery.
+  the target, or selecting History cancels it. A successful session restore
+  while Hubstaff is confirmed stopped chooses the first restored timer as the
+  new target. A lost or stale connection preserves an armed target until a
+  fresh tracking response permits recovery.
 - Explicit Start/Resume and switching require a fresh tracking check. Automatic
   resume uses the fresh running observation and never backdates elapsed time.
 - In Hubstaff mode, show a compact, stable indicator for checking, tracking,
