@@ -104,8 +104,10 @@ metadata supplies corrected totals and splits the original timeline. Applying
 the same result again cannot deduct time twice. Pause/end/close and relaunch
 do not discard pending verification; old sessions can reconcile in the background.
 
-The default evidence path is `$XDG_DATA_HOME/Hubstaff/logs/audit.log`, falling
-back to `$HOME/.local/share/Hubstaff/logs/audit.log`. Override it with
+On macOS, the default evidence path is
+`$HOME/Library/Application Support/Hubstaff/logs/audit.log`. On Linux it is
+`$XDG_DATA_HOME/Hubstaff/logs/audit.log`, falling back to
+`$HOME/.local/share/Hubstaff/logs/audit.log`. Override it with
 `LBX_HUBSTAFF_AUDIT_LOG` for another installation or an isolated test log.
 LBX reads only this local file, up to 8 MiB, and never changes Hubstaff.
 The parser uses observed desktop START_TRACKING/STOP_TRACKING records and
@@ -122,8 +124,13 @@ sessions to one timer at a time. Existing records and local time are preserved.
 
 ## Setup
 
-Normal launch discovers `HubstaffCLI.bin.x86_64` in the user's `Hubstaff`
-installation directory or on `PATH`:
+Normal launch discovers the installed Hubstaff CLI:
+
+- macOS checks `~/Applications/Hubstaff.app/Contents/MacOS/HubstaffCLI` and
+  `/Applications/Hubstaff.app/Contents/MacOS/HubstaffCLI`, then checks `PATH`
+  for `HubstaffCLI`.
+- Linux checks `~/Hubstaff/HubstaffCLI.bin.x86_64`, then checks `PATH`
+  for `HubstaffCLI.bin.x86_64`.
 
 ```bash
 cargo run
@@ -156,8 +163,8 @@ Standalone mode does not query Hubstaff. Either mode supports the existing
 The adapter invokes only these fixed command arguments, without a shell:
 
 ```text
-HubstaffCLI.bin.x86_64 send wait-login
-HubstaffCLI.bin.x86_64 send status
+<Hubstaff CLI> send wait-login
+<Hubstaff CLI> send status
 ```
 
 `wait-login` reports login and readiness. LBX runs it at startup and again after

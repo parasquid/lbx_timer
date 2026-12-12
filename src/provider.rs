@@ -16,6 +16,11 @@ pub const HUBSTAFF_POLL_INTERVAL: Duration = Duration::from_secs(2);
 pub const HUBSTAFF_FRESHNESS: Duration = Duration::from_secs(6);
 const HUBSTAFF_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
+#[cfg(target_os = "macos")]
+const CLI_NAME: &str = "HubstaffCLI";
+#[cfg(target_os = "macos")]
+const CLI_BUNDLE_PATH: &str = "Hubstaff.app/Contents/MacOS/HubstaffCLI";
+#[cfg(not(target_os = "macos"))]
 const CLI_NAME: &str = "HubstaffCLI.bin.x86_64";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,11 +101,8 @@ pub fn discover(env: DiscoveryEnv) -> ObserverConfig {
         };
     }
 
-    if let Some(home) = env.home {
-        let candidate = home.join("Hubstaff").join(CLI_NAME);
-        if is_executable(&candidate) {
-            return ObserverConfig::Hubstaff(candidate);
-        }
+    if let Some(cli) = installed_cli(env.home.as_deref()) {
+        return ObserverConfig::Hubstaff(cli);
     }
     if let Some(search_path) = env.path {
         for directory in std::env::split_paths(&search_path) {
@@ -111,6 +113,20 @@ pub fn discover(env: DiscoveryEnv) -> ObserverConfig {
         }
     }
     ObserverConfig::Standalone
+}
+
+#[cfg(target_os = "macos")]
+fn installed_cli(home: Option<&Path>) -> Option<PathBuf> {
+    home.map(|home| home.join("Applications").join(CLI_BUNDLE_PATH))
+        .into_iter()
+        .chain([Path::new("/Applications").join(CLI_BUNDLE_PATH)])
+        .find(|candidate| is_executable(candidate))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn installed_cli(home: Option<&Path>) -> Option<PathBuf> {
+    home.map(|home| home.join("Hubstaff").join(CLI_NAME))
+        .filter(|candidate| is_executable(candidate))
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -281,7 +297,6 @@ async fn read_capped<R: AsyncRead + Unpin>(mut reader: R) -> Result<CappedOutput
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::ffi::OsString;
     use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
@@ -355,9 +370,13 @@ mod tests {
     #[test]
     fn discovery_honors_standalone_override_and_never_falls_back_from_bad_explicit_cli() {
         let temp = TempDir::new();
-        let hubstaff_dir = temp.0.join("Hubstaff");
-        fs::create_dir(&hubstaff_dir).unwrap();
-        let cli = hubstaff_dir.join("HubstaffCLI.bin.x86_64");
+        #[cfg(target_os = "macos")]
+        let cli = temp
+            .0
+            .join("Applications/Hubstaff.app/Contents/MacOS/HubstaffCLI");
+        #[cfg(not(target_os = "macos"))]
+        let cli = temp.0.join("Hubstaff/HubstaffCLI.bin.x86_64");
+        fs::create_dir_all(cli.parent().unwrap()).unwrap();
         executable(&cli, "#!/bin/sh\nexit 0\n");
 
         assert_eq!(
@@ -387,15 +406,18 @@ mod tests {
             }),
             ObserverConfig::Hubstaff(cli.clone())
         );
+        // On macOS the system installation takes precedence over PATH.
+        #[cfg(not(target_os = "macos"))]
         assert_eq!(
             discover(DiscoveryEnv {
                 standalone: false,
                 explicit_cli: None,
                 home: None,
-                path: Some(OsString::from(hubstaff_dir.as_os_str())),
+                path: Some(cli.parent().unwrap().as_os_str().to_owned()),
             }),
             ObserverConfig::Hubstaff(cli)
         );
+        #[cfg(not(target_os = "macos"))]
         assert_eq!(
             discover(DiscoveryEnv {
                 standalone: false,

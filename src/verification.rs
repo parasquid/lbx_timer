@@ -97,14 +97,21 @@ impl TimeVerification {
 pub fn audit_log_path() -> Option<PathBuf> {
     std::env::var_os("LBX_HUBSTAFF_AUDIT_LOG")
         .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("XDG_DATA_HOME")
-                .map(PathBuf::from)
-                .or_else(|| {
-                    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))
-                })
-                .map(|data| data.join("Hubstaff/logs/audit.log"))
-        })
+        .or_else(|| hubstaff_data_dir().map(|data| data.join("Hubstaff/logs/audit.log")))
+}
+
+fn hubstaff_data_dir() -> Option<PathBuf> {
+    let home = || std::env::var_os("HOME").map(PathBuf::from);
+    #[cfg(target_os = "macos")]
+    {
+        home().map(|home| home.join("Library/Application Support"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| home().map(|home| home.join(".local/share")))
+    }
 }
 
 /// Read only the local audit log, off the GUI thread. Missing, truncated, or
