@@ -11,7 +11,7 @@ use lbx_timer::storage::{
     PortableEvent, PortableHistory, PortableSession, PortableTask, PortableVerification, SessionEnd,
 };
 use lbx_timer::sync::{HandoffTimerState, PortableHandoffTimer, SyncCommand};
-use lbx_timer::sync_diagnostics::SyncDiagnosticReason;
+use lbx_timer::sync_diagnostics::{append_path_suffix, SyncDiagnosticReason};
 use lbx_timer::verification::VerificationState;
 use lbx_timer::{Event, EventCause, EventKind, TaskState, TimerState, MAX_TIMERS};
 use std::time::{Duration, Instant};
@@ -90,7 +90,7 @@ fn synthetic_shared_history() -> PortableHistory {
         .map(|index| {
             let session_index = index / 2;
             let id = format!("synthetic-timer-{index}");
-            let continues_task_id = (index >= 2 && index < 20 && index % 2 == 0)
+            let continues_task_id = ((2..20).contains(&index) && index % 2 == 0)
                 .then(|| format!("synthetic-timer-{}", index - 2));
             let series_id = continues_task_id
                 .as_ref()
@@ -483,7 +483,7 @@ fn expired_handoff_request_has_short_guidance_and_a_distinct_timeout_diagnostic(
     );
     let primary = bounds_for(&app, "primary-action");
     assert!(primary.y - (message.y + message.height) >= 6.0);
-    let log = std::fs::read_to_string(db.0.with_added_extension("sync.log")).unwrap();
+    let log = std::fs::read_to_string(append_path_suffix(&db.0, "sync.log")).unwrap();
     assert!(log.contains("class=timeout reason=handoff_request_expired"));
 }
 
@@ -662,6 +662,41 @@ fn settings_page_exposes_url_only_sync_setup_and_fit_geometry() {
     click_text(&mut app, "Back");
     assert_text(&app, "LBX Timer");
     assert!(!has_id(&app, "settings-title"));
+}
+
+#[test]
+fn settings_shows_build_version_in_setup_and_connected_states() {
+    let db = TempDb::new("settings-build-version");
+    let mut app = App::at_path(db.0.clone());
+    let _ = app.update(Message::OpenSettings);
+    let expected_version = format!("Version {}", env!("CARGO_PKG_VERSION"));
+
+    assert_text(&app, &expected_version);
+    let setup_bounds = bounds_for(&app, "settings-version");
+    assert!(
+        setup_bounds.x >= 0.0 && setup_bounds.x + setup_bounds.width <= SIZE.0,
+        "setup version label overflows width: {setup_bounds:?}"
+    );
+    assert!(
+        setup_bounds.y >= 0.0 && setup_bounds.y + setup_bounds.height <= SIZE.1,
+        "setup version label overflows height: {setup_bounds:?}"
+    );
+
+    app.sync_config = Some(
+        SyncConfig::new("https://sync.example.test", "workspace-a")
+            .expect("valid test sync config"),
+    );
+    assert_text(&app, &expected_version);
+    assert_text(&app, "Sync is enabled");
+    let connected_bounds = bounds_for(&app, "settings-version");
+    assert!(
+        connected_bounds.x >= 0.0 && connected_bounds.x + connected_bounds.width <= SIZE.0,
+        "connected version label overflows width: {connected_bounds:?}"
+    );
+    assert!(
+        connected_bounds.y >= 0.0 && connected_bounds.y + connected_bounds.height <= SIZE.1,
+        "connected version label overflows height: {connected_bounds:?}"
+    );
 }
 
 #[test]
@@ -968,7 +1003,7 @@ fn continue_paused_session_loads_without_claiming_until_the_user_starts() {
     let operation_id = command.operation_id().to_owned();
     remote.apply(&command).unwrap();
     let _task = app.update(Message::SyncCommandFinished {
-        action: SyncCommandAction::ClaimForStart("shared-timer".into()),
+        action: Box::new(SyncCommandAction::ClaimForStart("shared-timer".into())),
         operation_id,
         result: Ok(remote),
     });
@@ -1310,7 +1345,7 @@ fn resume_after_local_sync_pause_claims_the_handoff_before_starting() {
     let mut remote = app.sync_workspace.clone().unwrap();
     remote.apply(&command).unwrap();
     let _task = app.update(Message::SyncCommandFinished {
-        action: SyncCommandAction::ClaimForStart(timer_id.clone()),
+        action: Box::new(SyncCommandAction::ClaimForStart(timer_id.clone())),
         operation_id,
         result: Ok(remote),
     });
@@ -1343,7 +1378,7 @@ fn ending_a_locally_paused_sync_session_claims_control_first() {
     let mut remote = app.sync_workspace.clone().unwrap();
     remote.apply(&command).unwrap();
     let _task = app.update(Message::SyncCommandFinished {
-        action: SyncCommandAction::ClaimForEnd,
+        action: Box::new(SyncCommandAction::ClaimForEnd),
         operation_id: claim_operation,
         result: Ok(remote.clone()),
     });
@@ -1356,7 +1391,7 @@ fn ending_a_locally_paused_sync_session_claims_control_first() {
         .any(|summary| summary.id() == session_id && summary.session.ended_at.is_some()));
     remote.apply(&end_command).unwrap();
     let _task = app.update(Message::SyncCommandFinished {
-        action: SyncCommandAction::EndSession(session_id.clone()),
+        action: Box::new(SyncCommandAction::EndSession(session_id.clone())),
         operation_id: end_command.operation_id().to_owned(),
         result: Ok(remote.clone()),
     });
@@ -1411,7 +1446,7 @@ fn closing_a_synced_window_pauses_every_timer_and_keeps_the_session_open() {
     };
     workspace.apply(&command).unwrap();
     let _task = app.update(Message::SyncCommandFinished {
-        action,
+        action: Box::new(action),
         operation_id: command.operation_id().to_owned(),
         result: Ok(workspace.clone()),
     });
@@ -1523,7 +1558,7 @@ fn legacy_pristine_handoff_missing_from_newer_workspace_is_skipped_without_losin
     let status = bounds_for(&app, "sync-status");
     assert!(status.x >= 0.0 && status.x + status.width <= SIZE.0);
 
-    let log_path = db.0.with_added_extension("sync.log");
+    let log_path = append_path_suffix(&db.0, "sync.log");
     let first_log = std::fs::read_to_string(&log_path).unwrap();
     assert!(first_log.contains("event=failure stage=runtime operation=checkpoint"));
     assert!(first_log.contains("reason=checkpoint_missing_from_newer_workspace"));
@@ -1591,7 +1626,7 @@ fn edited_legacy_handoff_conflict_is_logged_once_and_recovers_when_remote_contai
         ));
     assert_text(&app, "Sync failed");
 
-    let log_path = db.0.with_added_extension("sync.log");
+    let log_path = append_path_suffix(&db.0, "sync.log");
     let first_log = std::fs::read_to_string(&log_path).unwrap();
     assert_eq!(
         first_log
@@ -1671,7 +1706,7 @@ fn legacy_pristine_handoff_with_pending_outbox_is_preserved_and_replayed() {
     assert!(app.sync_busy, "the saved outbox operation should replay");
     assert!(engine(&app).local_handoff().unwrap().is_some());
     assert_eq!(engine(&app).pending_sync_commands().unwrap(), vec![command]);
-    assert!(!db.0.with_added_extension("sync.log").exists());
+    assert!(!append_path_suffix(&db.0, "sync.log").exists());
 }
 
 #[test]
@@ -1728,7 +1763,7 @@ fn parallel_and_linked_legacy_handoffs_are_kept_when_missing_from_newer_workspac
             .is_some_and(|error| error.contains("newer workspace does not contain")));
         assert!(engine(&app).local_handoff().unwrap().is_some());
         assert_text(&app, "Sync failed");
-        let log = std::fs::read_to_string(db.0.with_added_extension("sync.log")).unwrap();
+        let log = std::fs::read_to_string(append_path_suffix(&db.0, "sync.log")).unwrap();
         assert!(log.contains("event=failure stage=runtime operation=checkpoint"));
         assert!(!log.contains("event=resolved stage=runtime operation=checkpoint"));
     }
@@ -1779,7 +1814,7 @@ fn rejected_stale_outbox_operation_is_removed_and_workspace_is_refetched() {
         .unwrap();
 
     let _task = app.update(Message::SyncCommandFinished {
-        action: SyncCommandAction::Replay(command),
+        action: Box::new(SyncCommandAction::Replay(command)),
         operation_id: "stale-claim-op".into(),
         result: Err(SyncClientError::Conflict),
     });
@@ -1787,7 +1822,7 @@ fn rejected_stale_outbox_operation_is_removed_and_workspace_is_refetched() {
     assert!(engine(&app).pending_sync_commands().unwrap().is_empty());
     assert!(app.sync_busy, "fetching the current workspace should start");
     assert!(app.sync_error.is_some());
-    let log = std::fs::read_to_string(db.0.with_added_extension("sync.log")).unwrap();
+    let log = std::fs::read_to_string(append_path_suffix(&db.0, "sync.log")).unwrap();
     assert!(log.contains("event=failure stage=runtime operation=claim"));
     assert!(log.contains("event=resolved stage=runtime operation=claim"));
 }
@@ -1807,7 +1842,7 @@ fn sync_command_failure_and_retry_write_redacted_recovery_diagnostics() {
     };
 
     let _ = app.update(Message::SyncCommandFinished {
-        action: SyncCommandAction::Replay(command.clone()),
+        action: Box::new(SyncCommandAction::Replay(command.clone())),
         operation_id: command.operation_id().into(),
         result: Err(SyncClientError::HttpStatusReason {
             status: 400,
@@ -1816,7 +1851,7 @@ fn sync_command_failure_and_retry_write_redacted_recovery_diagnostics() {
     });
     assert!(app.sync_error.is_some());
 
-    let log_path = db.0.with_added_extension("sync.log");
+    let log_path = append_path_suffix(&db.0, "sync.log");
     let failure_log = std::fs::read_to_string(&log_path).unwrap();
     assert!(failure_log.contains("event=failure stage=runtime operation=claim status=400"));
     assert!(failure_log.contains("reason=history_event_details_too_long"));
@@ -1829,7 +1864,7 @@ fn sync_command_failure_and_retry_write_redacted_recovery_diagnostics() {
     workspace.owner_host_id = Some(config.host_id);
     let fetched_workspace = workspace.clone();
     let _ = app.update(Message::SyncCommandFinished {
-        action: SyncCommandAction::Replay(command.clone()),
+        action: Box::new(SyncCommandAction::Replay(command.clone())),
         operation_id: command.operation_id().into(),
         result: Ok(workspace),
     });
@@ -1865,7 +1900,7 @@ fn settings_connection_test_failure_is_persistent_and_recovers() {
     let _ = app.update(failed_test.clone());
     let _ = app.update(failed_test);
 
-    let log_path = db.0.with_added_extension("sync.log");
+    let log_path = append_path_suffix(&db.0, "sync.log");
     let failed_log = std::fs::read_to_string(&log_path).unwrap();
     assert!(failed_log.contains("event=failure stage=settings operation=fetch status=400"));
     assert_eq!(failed_log.matches("event=failure").count(), 1);
@@ -2632,7 +2667,7 @@ fn hubstaff_startup_intent_survives_readiness_failure_until_fresh_tracking() {
 #[test]
 fn hubstaff_diagnostics_capture_failed_poll_and_manual_override() {
     let (db, mut app) = hubstaff_app("hubstaff-diagnostics");
-    let path = db.0.with_added_extension("hubstaff.log");
+    let path = append_path_suffix(&db.0, "hubstaff.log");
     app.diagnostics = Some(diagnostics::Diagnostics::beside_database(db.0.clone()));
 
     let _ = app.begin_hubstaff_poll(None);

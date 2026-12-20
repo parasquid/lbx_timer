@@ -131,6 +131,8 @@ that protect it.
   who can reach the server can read and change the shared data.
   Once enabled, show the connected server and status. Keep the bound
   destination read-only.
+- Show the installed LBX Timer version in Settings, before and after sync
+  setup. Use the package version so people can compare builds across computers.
 - **Back** returns to the timer without saving edits. Keep local timers
   running while Settings is open. Preserve recorded sessions when enabling
   sync and clearly indicate when a restart is needed.

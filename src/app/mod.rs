@@ -109,7 +109,7 @@ enum Message {
     },
     SyncFetched(Result<SyncWorkspace, SyncClientError>),
     SyncCommandFinished {
-        action: SyncCommandAction,
+        action: Box<SyncCommandAction>,
         operation_id: String,
         result: Result<SyncWorkspace, SyncClientError>,
     },
@@ -1492,7 +1492,7 @@ impl App {
                 }
             },
             move |result| Message::SyncCommandFinished {
-                action,
+                action: Box::new(action),
                 operation_id,
                 result,
             },
@@ -3510,7 +3510,7 @@ impl App {
                 action,
                 operation_id,
                 result,
-            } => return self.handle_sync_command_finished(action, operation_id, result),
+            } => return self.handle_sync_command_finished(*action, operation_id, result),
             Message::ToggleMiniMode => {
                 self.mini_mode = true;
                 return iced::window::oldest().and_then(|id| {

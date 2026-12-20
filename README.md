@@ -18,6 +18,11 @@ History's timer breakdown and timeline.
 
 ## Run
 
+Download a Linux or macOS archive from [GitHub Releases](https://github.com/parasquid/lbx_timer/releases).
+Extract it and run `./lbx-timer` from the directory containing the executable.
+Use `./lbx-timer --standalone` to work without Hubstaff. Open **Settings**
+to check your installed version. Local timing requires no server.
+
 From the LBX Timer project root:
 
 ```bash
@@ -36,6 +41,12 @@ In Hubstaff mode a fresh session follows confirmed tracking at launch.
 Restored sessions stay paused.
 
 ## Sync between computers
+
+Sync is optional. Provide your own PocketBase server or
+[run one locally with Docker Compose](deploy/pocketbase/README.md).
+Install the LBX hooks and migrations on that server. Both computers must
+reach the same instance over a trusted private network. A loopback address
+such as `127.0.0.1` works only on the machine running PocketBase.
 
 On each computer, open **Settings** at the top of the full window.
 

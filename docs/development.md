@@ -1,7 +1,22 @@
 # Development
 
-The normal user path is `cargo run` from the project root. This page collects
-optional toolchain, build, test, and isolated-data instructions.
+For packaged builds, see the [download instructions](../README.md#run).
+This page covers building and testing from source.
+
+## Releases
+
+1. Set the package version in `Cargo.toml` using semantic versioning and
+   update the package entry in `Cargo.lock`. Settings displays that version.
+2. Write `docs/releases/vX.Y.Z.md` with changes, upgrade requirements and
+   any client and server compatibility notes. Commit and push the changes.
+3. Tag the reviewed commit `vX.Y.Z` and push that tag. The Release workflow
+   checks it against Cargo, tests the project and builds archives for Linux
+   x86-64, Apple Silicon and Intel Macs.
+4. Review the draft prerelease. Download its three archives and
+   `SHA256SUMS` into a clean directory. Run `sha256sum -c SHA256SUMS`
+   on Linux or `shasum -a 256 -c SHA256SUMS` on macOS. Extract each archive
+   separately. Check the version in Settings on available platforms and
+   note any untested platforms before publishing.
 
 ## Requirements
 

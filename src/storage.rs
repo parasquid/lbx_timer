@@ -383,6 +383,29 @@ struct Context<'a> {
     related_task_id: Option<&'a str>,
 }
 
+struct ExistingSyncedEvent {
+    task_id: String,
+    kind: String,
+    occurred_at: String,
+    elapsed_ms: i64,
+    details: Option<String>,
+    cause: Option<String>,
+    related_task_id: Option<String>,
+}
+
+struct ExistingSyncedVerification {
+    task_id: String,
+    started_at: String,
+    ended_at: Option<String>,
+    elapsed_start_ms: i64,
+    elapsed_end_ms: Option<i64>,
+    state: String,
+    reason: String,
+    evidence: String,
+    excluded_ranges: String,
+    excluded_ms: i64,
+}
+
 /// Apply one state transition and its event inside an open transaction.
 fn apply_transition(
     tx: &Transaction<'_>,
@@ -1265,41 +1288,38 @@ impl AppData {
         }
 
         for event in &handoff.events {
-            let existing: Option<(
-                String,
-                String,
-                String,
-                i64,
-                Option<String>,
-                Option<String>,
-                Option<String>,
-            )> = tx
+            let existing: Option<ExistingSyncedEvent> = tx
                 .query_row(
                     "SELECT task_id, kind, occurred_at, elapsed_ms, details, cause,
                             related_task_id
                        FROM events WHERE sync_id = ?1",
                     params![event.sync_id],
                     |row| {
-                        Ok((
-                            row.get(0)?,
-                            row.get(1)?,
-                            row.get(2)?,
-                            row.get(3)?,
-                            row.get(4)?,
-                            row.get(5)?,
-                            row.get(6)?,
-                        ))
+                        Ok(ExistingSyncedEvent {
+                            task_id: row.get(0)?,
+                            kind: row.get(1)?,
+                            occurred_at: row.get(2)?,
+                            elapsed_ms: row.get(3)?,
+                            details: row.get(4)?,
+                            cause: row.get(5)?,
+                            related_task_id: row.get(6)?,
+                        })
                     },
                 )
                 .optional()?;
-            if let Some((task, kind, at, elapsed, details, cause, related)) = existing {
-                if task != event.task_id
-                    || EventKind::parse(&kind)? != event.kind
-                    || parse_timestamp(at)? != event.occurred_at
-                    || elapsed != event.elapsed_ms
-                    || details != event.details
-                    || cause.as_deref().map(EventCause::parse).transpose()? != event.cause
-                    || related != event.related_task_id
+            if let Some(existing) = existing {
+                if existing.task_id != event.task_id
+                    || EventKind::parse(&existing.kind)? != event.kind
+                    || parse_timestamp(existing.occurred_at)? != event.occurred_at
+                    || existing.elapsed_ms != event.elapsed_ms
+                    || existing.details != event.details
+                    || existing
+                        .cause
+                        .as_deref()
+                        .map(EventCause::parse)
+                        .transpose()?
+                        != event.cause
+                    || existing.related_task_id != event.related_task_id
                 {
                     return Err(AppError::SyncConflict(format!(
                         "event {} differs from local history",
@@ -1326,62 +1346,39 @@ impl AppData {
         }
         for verification in &handoff.verifications {
             let ranges = encode_excluded_ranges(&verification.excluded_ranges)?;
-            let existing: Option<(
-                String,
-                String,
-                Option<String>,
-                i64,
-                Option<i64>,
-                String,
-                String,
-                String,
-                String,
-                i64,
-            )> = tx
+            let existing: Option<ExistingSyncedVerification> = tx
                 .query_row(
                     "SELECT task_id, started_at, ended_at, elapsed_start_ms, elapsed_end_ms,
                             state, reason, evidence, excluded_ranges, excluded_ms
                        FROM time_verifications WHERE sync_id = ?1",
                     params![verification.sync_id],
                     |row| {
-                        Ok((
-                            row.get(0)?,
-                            row.get(1)?,
-                            row.get(2)?,
-                            row.get(3)?,
-                            row.get(4)?,
-                            row.get(5)?,
-                            row.get(6)?,
-                            row.get(7)?,
-                            row.get(8)?,
-                            row.get(9)?,
-                        ))
+                        Ok(ExistingSyncedVerification {
+                            task_id: row.get(0)?,
+                            started_at: row.get(1)?,
+                            ended_at: row.get(2)?,
+                            elapsed_start_ms: row.get(3)?,
+                            elapsed_end_ms: row.get(4)?,
+                            state: row.get(5)?,
+                            reason: row.get(6)?,
+                            evidence: row.get(7)?,
+                            excluded_ranges: row.get(8)?,
+                            excluded_ms: row.get(9)?,
+                        })
                     },
                 )
                 .optional()?;
-            if let Some((
-                task,
-                started,
-                ended,
-                start_ms,
-                end_ms,
-                state,
-                reason,
-                evidence,
-                saved_ranges,
-                excluded_ms,
-            )) = existing
-            {
-                let same = task == verification.task_id
-                    && parse_timestamp(started)? == verification.started_at
-                    && ended.map(parse_timestamp).transpose()? == verification.ended_at
-                    && start_ms == verification.elapsed_start_ms
-                    && end_ms == verification.elapsed_end_ms
-                    && state == verification.state.as_str()
-                    && reason == verification.reason
-                    && evidence == verification.evidence
-                    && saved_ranges == ranges
-                    && excluded_ms == verification.excluded_ms;
+            if let Some(existing) = existing {
+                let same = existing.task_id == verification.task_id
+                    && parse_timestamp(existing.started_at)? == verification.started_at
+                    && existing.ended_at.map(parse_timestamp).transpose()? == verification.ended_at
+                    && existing.elapsed_start_ms == verification.elapsed_start_ms
+                    && existing.elapsed_end_ms == verification.elapsed_end_ms
+                    && existing.state == verification.state.as_str()
+                    && existing.reason == verification.reason
+                    && existing.evidence == verification.evidence
+                    && existing.excluded_ranges == ranges
+                    && existing.excluded_ms == verification.excluded_ms;
                 if !same {
                     return Err(AppError::SyncConflict(format!(
                         "verification {} differs from local history",

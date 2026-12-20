@@ -3,7 +3,8 @@ use lbx_timer::sync_client::{
     handle_cli, validate_server_url, PocketBaseClient, SyncClientError, SyncConfig,
 };
 use lbx_timer::sync_diagnostics::{
-    SyncDiagnosticOperation, SyncDiagnosticReason, SyncDiagnosticStage, SyncDiagnostics,
+    append_path_suffix, SyncDiagnosticOperation, SyncDiagnosticReason, SyncDiagnosticStage,
+    SyncDiagnostics,
 };
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -34,7 +35,7 @@ fn url_only_setup_is_setup_only_and_uses_personal_workspace() {
     let previous = std::env::var_os("LBX_TIMER_SYNC_CONFIG");
     std::env::set_var("LBX_TIMER_SYNC_CONFIG", &config_path);
 
-    let results = (|| {
+    let results = {
         let args = vec!["--sync-server".into(), "https://sync.example.test".into()];
         let first_result = handle_cli(&args);
         let first = SyncConfig::load().unwrap();
@@ -67,7 +68,7 @@ fn url_only_setup_is_setup_only_and_uses_personal_workspace() {
             changed_result,
             after_change,
         )
-    })();
+    };
 
     match previous {
         Some(value) => std::env::set_var("LBX_TIMER_SYNC_CONFIG", value),
@@ -586,7 +587,7 @@ fn sync_status_logs_400_and_recovery_without_opening_the_default_database() {
         !database.exists(),
         "CLI diagnostics must not open the database"
     );
-    let log = std::fs::read_to_string(database.with_added_extension("sync.log")).unwrap();
+    let log = std::fs::read_to_string(append_path_suffix(&database, "sync.log")).unwrap();
     assert!(log.contains("event=failure stage=cli_status operation=fetch status=400"));
     assert!(log.contains("reason=history_event_details_too_long"));
     assert!(log.contains("event=recovered stage=cli_status operation=fetch"));

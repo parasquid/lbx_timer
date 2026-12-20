@@ -209,9 +209,9 @@ pub struct SyncDiagnostics {
 
 impl SyncDiagnostics {
     pub fn beside_database(database: &Path) -> Self {
-        let path = database.with_added_extension("sync.log");
-        let previous = database.with_added_extension("sync.log.1");
-        let lock_path = database.with_added_extension("sync.log.lock");
+        let path = append_path_suffix(database, "sync.log");
+        let previous = append_path_suffix(database, "sync.log.1");
+        let lock_path = append_path_suffix(database, "sync.log.lock");
         Self {
             path,
             previous,
@@ -306,6 +306,7 @@ impl SyncDiagnostics {
         }
         let file = OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(&self.lock_path)?;
@@ -399,7 +400,7 @@ fn trim_log_to_limit(path: &Path) -> io::Result<()> {
     let mut tail = Vec::new();
     reader.take(MAX_LOG_BYTES).read_to_end(&mut tail)?;
 
-    let temporary = path.with_added_extension("trim.tmp");
+    let temporary = append_path_suffix(path, "trim.tmp");
     let mut output = OpenOptions::new()
         .create(true)
         .truncate(true)
@@ -410,6 +411,14 @@ fn trim_log_to_limit(path: &Path) -> io::Result<()> {
     drop(output);
     fs::remove_file(path)?;
     fs::rename(temporary, path)
+}
+
+/// Append a dotted suffix to a path without converting its existing bytes to UTF-8.
+pub fn append_path_suffix(path: &Path, extension: &str) -> PathBuf {
+    let mut path = path.as_os_str().to_os_string();
+    path.push(".");
+    path.push(extension);
+    PathBuf::from(path)
 }
 
 fn parse_failure(line: &str) -> Option<(DiagnosticKey, DiagnosticRecord)> {
@@ -492,6 +501,7 @@ fn set_private_permissions(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsString;
     use uuid::Uuid;
 
     #[test]
@@ -511,6 +521,70 @@ mod tests {
         assert!(!line.contains("https://"));
         assert!(!line.contains("workspace-id"));
         assert!(!line.contains("timer notes"));
+        fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn paths_append_suffixes_to_extensionless_and_multi_extension_names() {
+        let extensionless = SyncDiagnostics::beside_database(Path::new("timer"));
+        assert_eq!(extensionless.path(), Path::new("timer.sync.log"));
+        assert_eq!(extensionless.previous_path(), Path::new("timer.sync.log.1"));
+
+        let multi_extension = SyncDiagnostics::beside_database(Path::new("timer.backup.db"));
+        assert_eq!(
+            multi_extension.path(),
+            Path::new("timer.backup.db.sync.log")
+        );
+        assert_eq!(
+            multi_extension.previous_path(),
+            Path::new("timer.backup.db.sync.log.1")
+        );
+        assert_eq!(
+            multi_extension.lock_path,
+            Path::new("timer.backup.db.sync.log.lock")
+        );
+        assert_eq!(
+            append_path_suffix(multi_extension.path(), "trim.tmp"),
+            Path::new("timer.backup.db.sync.log.trim.tmp")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn paths_preserve_non_utf8_database_names() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+        let database = PathBuf::from(OsString::from_vec(b"timer-\xff.db".to_vec()));
+        let diagnostics = SyncDiagnostics::beside_database(&database);
+        assert_eq!(
+            diagnostics.path().as_os_str().as_bytes(),
+            b"timer-\xff.db.sync.log"
+        );
+        assert_eq!(
+            diagnostics.previous_path().as_os_str().as_bytes(),
+            b"timer-\xff.db.sync.log.1"
+        );
+    }
+
+    #[test]
+    fn lock_file_open_preserves_existing_contents() {
+        let temp = std::env::temp_dir().join(format!("lbx-sync-diagnostics-{}", Uuid::new_v4()));
+        fs::create_dir_all(&temp).unwrap();
+        let diagnostics = SyncDiagnostics::beside_database(&temp.join("timer.db"));
+        fs::write(&diagnostics.lock_path, b"existing lock metadata").unwrap();
+
+        diagnostics
+            .record_failure(
+                SyncDiagnosticStage::Runtime,
+                SyncDiagnosticOperation::Fetch,
+                SyncDiagnosticError::http(400, Some(SyncDiagnosticReason::InvalidSyncData)),
+            )
+            .unwrap();
+
+        assert_eq!(
+            fs::read(&diagnostics.lock_path).unwrap(),
+            b"existing lock metadata"
+        );
         fs::remove_dir_all(temp).unwrap();
     }
 }

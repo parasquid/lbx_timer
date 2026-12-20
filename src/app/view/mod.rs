@@ -260,6 +260,8 @@ impl App {
                 text("Sync").size(TEXT_TITLE),
                 sync_section,
                 sharing_note,
+                container(text(format!("Version {}", env!("CARGO_PKG_VERSION"))).size(TEXT_SMALL))
+                    .id(Id::new("settings-version")),
             ]
             .spacing(SPACE_L)
             .width(Length::Fill),
