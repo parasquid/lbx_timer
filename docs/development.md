@@ -9,10 +9,12 @@ This page covers building and testing from source.
    update the package entry in `Cargo.lock`. Settings displays that version.
 2. Write `docs/releases/vX.Y.Z.md` with changes, upgrade requirements and
    any client and server compatibility notes. Commit and push the changes.
-3. Tag the reviewed commit `vX.Y.Z` and push that tag. The Release workflow
-   checks it against Cargo, tests the project and builds archives for Linux
+3. Run `bash scripts/check-release.sh` locally before tagging. Fix any
+   failures and repeat the checks on the commit you intend to release.
+4. Tag the reviewed commit `vX.Y.Z` and push that tag. The Release workflow
+   checks it against Cargo and builds archives for Linux
    x86-64, Apple Silicon and Intel Macs.
-4. Review the draft prerelease. Download its three archives and
+5. Review the draft prerelease. Download its three archives and
    `SHA256SUMS` into a clean directory. Run `sha256sum -c SHA256SUMS`
    on Linux or `shasum -a 256 -c SHA256SUMS` on macOS. Extract each archive
    separately. Check the version in Settings on available platforms and

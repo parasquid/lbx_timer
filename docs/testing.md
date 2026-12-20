@@ -2,6 +2,11 @@
 
 ## Running the checks
 
+Run `bash scripts/check-release.sh` locally before a release. It runs
+formatting, Clippy, the Rust suite, Hubstaff mock tests and packaging tests.
+GitHub Actions handles builds, packaging and draft releases. To run individual
+checks, use the commands below.
+
 ```bash
 ICED_TEST_BACKEND=tiny-skia cargo test --locked --all-targets
 cargo fmt --all -- --check
