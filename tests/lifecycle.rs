@@ -37,6 +37,10 @@ fn close_reopen_retains_identity_details_and_excludes_closed_gap() {
     drop(engine);
     let mut engine = TimerEngine::boot(db.open(), at(60000), 0).unwrap();
     assert!(engine.running().is_none());
+    assert_eq!(
+        engine.session().id,
+        engine.task(&id).unwrap().unwrap().session_id
+    );
     let previous = engine.task(&id).unwrap().unwrap();
     assert_eq!(previous.name, "Review batch");
     assert_eq!(previous.state, TaskState::Paused);
@@ -50,12 +54,12 @@ fn close_reopen_retains_identity_details_and_excludes_closed_gap() {
         .update_name_notes(&id, "Renamed later", "after stop")
         .unwrap();
     let new_id = engine.timers()[0].id.clone();
-    assert_ne!(new_id, id);
+    assert_eq!(new_id, id);
     engine.start(&new_id, at(63000), 3000).unwrap();
-    assert_eq!(engine.running().unwrap().elapsed_ms, 0);
+    assert_eq!(engine.running().unwrap().elapsed_ms, 5000);
     engine.end_session(at(65000), 5000).unwrap();
     let task = engine.task(&new_id).unwrap().unwrap();
-    assert_eq!(task.elapsed_ms, 2000);
+    assert_eq!(task.elapsed_ms, 7000);
     assert_eq!(task.state, TaskState::Completed);
     assert!(engine.running().is_none());
     assert_eq!(engine.task(&id).unwrap().unwrap().notes, "after stop");
@@ -156,7 +160,15 @@ fn event_triggers_survive_reopen_alongside_legacy_events() {
 
 fn simulate_schema_six(conn: &rusqlite::Connection) {
     conn.execute_batch(
-        "DROP TRIGGER exclusive_timer_insert;
+        "DROP TABLE sync_binding;
+         DROP TABLE sync_outbox;
+         DROP TABLE sync_local_handoffs;
+         DROP TABLE local_session_checkpoints;
+         DROP INDEX events_sync_id;
+         DROP INDEX verifications_sync_id;
+         ALTER TABLE events DROP COLUMN sync_id;
+         ALTER TABLE time_verifications DROP COLUMN sync_id;
+         DROP TRIGGER exclusive_timer_insert;
          DROP TRIGGER exclusive_timer_update;
          DROP TRIGGER exclusive_session_update;
          DROP INDEX running_tasks;
@@ -165,6 +177,185 @@ fn simulate_schema_six(conn: &rusqlite::Connection) {
          PRAGMA user_version = 6;",
     )
     .unwrap();
+}
+
+fn simulate_schema_seven(conn: &rusqlite::Connection) {
+    conn.execute_batch(
+        "DROP TABLE sync_binding;
+         DROP TABLE sync_outbox;
+         DROP TABLE sync_local_handoffs;
+         DROP TABLE local_session_checkpoints;
+         DROP INDEX events_sync_id;
+         DROP INDEX verifications_sync_id;
+         ALTER TABLE events DROP COLUMN sync_id;
+         ALTER TABLE time_verifications DROP COLUMN sync_id;
+         PRAGMA user_version = 7;",
+    )
+    .unwrap();
+}
+
+fn simulate_schema_eight(conn: &rusqlite::Connection) {
+    conn.execute_batch(
+        "DROP TABLE sync_binding;
+         DROP TABLE sync_outbox;
+         DROP TABLE sync_local_handoffs;
+         DROP TABLE local_session_checkpoints;
+         PRAGMA user_version = 8;",
+    )
+    .unwrap();
+}
+
+fn simulate_schema_nine(conn: &rusqlite::Connection) {
+    conn.execute_batch("DROP TABLE sync_binding; DROP TABLE sync_outbox; DROP TABLE local_session_checkpoints; PRAGMA user_version = 9;")
+        .unwrap();
+}
+
+fn simulate_schema_ten(conn: &rusqlite::Connection) {
+    conn.execute_batch(
+        "DROP TABLE sync_binding; DROP TABLE local_session_checkpoints; PRAGMA user_version = 10;",
+    )
+    .unwrap();
+}
+
+fn assert_local_checkpoint_schema(conn: &rusqlite::Connection) {
+    let exists: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_master
+              WHERE type = 'table' AND name = 'local_session_checkpoints'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(exists, 1);
+}
+
+#[test]
+fn schema_eleven_migration_adds_local_checkpoint_storage() {
+    let db = Database::new();
+    let conn = db.open();
+    drop(conn);
+    let raw = rusqlite::Connection::open(&db.0).unwrap();
+    raw.execute_batch("DROP TABLE local_session_checkpoints; PRAGMA user_version = 11;")
+        .unwrap();
+    drop(raw);
+    let data = db.open();
+    assert_local_checkpoint_schema(&rusqlite::Connection::open(&db.0).unwrap());
+    assert!(!data.has_sync_state().unwrap());
+    drop(data);
+}
+
+#[test]
+fn schema_ten_migration_adds_destination_binding_and_preserves_history() {
+    let db = Database::new();
+    let task_id;
+    {
+        let mut engine = TimerEngine::boot(db.open(), at(0), 0).unwrap();
+        task_id = engine.timers()[0].id.clone();
+        engine.start(&task_id, at(0), 0).unwrap();
+        engine.end_session(at(2_000), 2_000).unwrap();
+    }
+    {
+        let conn = rusqlite::Connection::open(&db.0).unwrap();
+        simulate_schema_ten(&conn);
+    }
+
+    let migrated = db.open();
+    assert_eq!(migrated.task(&task_id).unwrap().unwrap().elapsed_ms, 2_000);
+    assert!(!migrated.has_sync_state().unwrap());
+    assert_local_checkpoint_schema(&rusqlite::Connection::open(&db.0).unwrap());
+    drop(migrated);
+    let reopened = db.open();
+    assert_eq!(reopened.task(&task_id).unwrap().unwrap().elapsed_ms, 2_000);
+    let version: i64 = rusqlite::Connection::open(&db.0)
+        .unwrap()
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, lbx_timer::storage::SCHEMA_VERSION);
+}
+
+#[test]
+fn schema_nine_migration_adds_durable_sync_outbox() {
+    let db = Database::new();
+    let conn = db.open();
+    drop(conn);
+    let raw = rusqlite::Connection::open(&db.0).unwrap();
+    simulate_schema_nine(&raw);
+    drop(raw);
+    let data = db.open();
+    assert_local_checkpoint_schema(&rusqlite::Connection::open(&db.0).unwrap());
+    let version: i64 = rusqlite::Connection::open(&db.0)
+        .unwrap()
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, lbx_timer::storage::SCHEMA_VERSION);
+    drop(data);
+}
+
+#[test]
+fn schema_eight_migration_adds_local_handoff_storage_without_losing_history() {
+    let db = Database::new();
+    let task_id;
+    {
+        let mut engine = TimerEngine::boot(db.open(), at(0), 0).unwrap();
+        task_id = engine.timers()[0].id.clone();
+        engine.start(&task_id, at(0), 0).unwrap();
+        engine.end_session(at(2_000), 2_000).unwrap();
+    }
+    let conn = rusqlite::Connection::open(&db.0).unwrap();
+    simulate_schema_eight(&conn);
+    drop(conn);
+
+    let data = db.open();
+    assert_eq!(data.task(&task_id).unwrap().unwrap().elapsed_ms, 2_000);
+    assert_local_checkpoint_schema(&rusqlite::Connection::open(&db.0).unwrap());
+    let version: i64 = rusqlite::Connection::open(&db.0)
+        .unwrap()
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, lbx_timer::storage::SCHEMA_VERSION);
+    drop(data);
+}
+
+#[test]
+fn schema_seven_migration_assigns_stable_event_ids_and_reopens() {
+    let db = Database::new();
+    let task_id;
+    {
+        let mut engine = TimerEngine::boot(db.open(), at(0), 0).unwrap();
+        task_id = engine.timers()[0].id.clone();
+        engine.start(&task_id, at(0), 0).unwrap();
+        engine.tick(at(3_000), 3_000).unwrap();
+        engine.end_session(at(3_000), 3_000).unwrap();
+    }
+    let conn = rusqlite::Connection::open(&db.0).unwrap();
+    simulate_schema_seven(&conn);
+    drop(conn);
+
+    let first_ids = {
+        let data = db.open();
+        assert_local_checkpoint_schema(&rusqlite::Connection::open(&db.0).unwrap());
+        let events = data.events(&task_id).unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().all(|event| !event.sync_id.is_empty()));
+        let ids = events
+            .iter()
+            .map(|event| event.sync_id.clone())
+            .collect::<Vec<_>>();
+        assert_ne!(ids[0], ids[1]);
+        drop(data);
+        ids
+    };
+    let reopened = db.open();
+    assert_eq!(
+        reopened
+            .events(&task_id)
+            .unwrap()
+            .iter()
+            .map(|event| event.sync_id.clone())
+            .collect::<Vec<_>>(),
+        first_ids
+    );
+    drop(reopened);
 }
 
 #[test]
@@ -189,6 +380,7 @@ fn schema_six_migration_keeps_verification_and_defaults_to_exclusive() {
 
     for _ in 0..2 {
         let data = db.open();
+        assert_local_checkpoint_schema(&rusqlite::Connection::open(&db.0).unwrap());
         assert!(!data.session(&session).unwrap().unwrap().parallel);
         assert_eq!(data.task(&id).unwrap().unwrap().elapsed_ms, 3_000);
         assert_eq!(data.events(&id).unwrap().len(), 2);
@@ -216,7 +408,7 @@ fn parallel_timers_account_for_overlap_and_close_independently() {
     engine.pause_for_close(at(5_000), 5_000).unwrap();
     drop(engine);
 
-    let mut engine = TimerEngine::boot(db.open(), at(6_000), 0).unwrap();
+    let engine = TimerEngine::boot(db.open(), at(6_000), 0).unwrap();
     for id in [&a, &b] {
         let task = engine.task(id).unwrap().unwrap();
         assert_eq!(task.elapsed_ms, 4_000);
@@ -225,9 +417,7 @@ fn parallel_timers_account_for_overlap_and_close_independently() {
         assert_eq!(events.last().unwrap().kind, EventKind::ClosePause);
         assert!(events.iter().all(|event| event.related_task_id.is_none()));
     }
-    engine
-        .load_session(&session, lbx_timer::LoadMode::AddToCurrent, at(6_000), 0)
-        .unwrap();
+    assert_eq!(engine.session().id, session);
     assert!(engine.session().parallel);
 }
 
@@ -251,6 +441,7 @@ fn schema_five_migrates_without_changing_existing_records_and_reopens() {
     let original = std::fs::read(&db.0).unwrap();
     {
         let data = db.open();
+        assert_local_checkpoint_schema(&rusqlite::Connection::open(&db.0).unwrap());
         let task = data.task(&task_id).unwrap().unwrap();
         assert_eq!(
             (task.name.as_str(), task.notes.as_str(), task.elapsed_ms),
@@ -787,6 +978,25 @@ fn databases_with_another_schema_version_are_refused() {
         AppData::open(&foreign.0),
         Err(AppError::UnsupportedSchema { found: 0, .. })
     ));
+
+    let future = Database::new();
+    {
+        let conn = rusqlite::Connection::open(&future.0).unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TABLE user_data (body TEXT);
+             INSERT INTO user_data VALUES ('keep');
+             PRAGMA user_version = {};",
+            lbx_timer::storage::SCHEMA_VERSION + 1
+        ))
+        .unwrap();
+    }
+    let before = std::fs::read(&future.0).unwrap();
+    assert!(matches!(
+        AppData::open(&future.0),
+        Err(AppError::UnsupportedSchema { found, .. })
+            if found == lbx_timer::storage::SCHEMA_VERSION + 1
+    ));
+    assert_eq!(std::fs::read(&future.0).unwrap(), before);
 }
 
 #[test]
@@ -960,7 +1170,7 @@ fn moving_a_paused_timer_preserves_its_history_and_the_running_sibling() {
 }
 
 #[test]
-fn parallel_checkpoints_roll_back_together_and_recover_after_unclean_exit() {
+fn parallel_checkpoints_roll_back_together_and_clean_close_pause_every_timer() {
     let db = Database::new();
     let mut engine = TimerEngine::boot(db.open(), at(0), 0).unwrap();
     let a = engine.timers()[0].id.clone();
@@ -985,13 +1195,7 @@ fn parallel_checkpoints_roll_back_together_and_recover_after_unclean_exit() {
     conn.execute_batch("DROP TRIGGER fail_parallel_checkpoint;")
         .unwrap();
     engine.tick(at(2_000), 2_000).unwrap();
-    conn.execute_batch(
-        "CREATE TRIGGER fail_close BEFORE UPDATE OF ended_at ON sessions
-         BEGIN SELECT RAISE(ABORT, 'test interrupted close'); END;",
-    )
-    .unwrap();
     drop(engine);
-    conn.execute_batch("DROP TRIGGER fail_close;").unwrap();
     drop(conn);
 
     let engine = TimerEngine::boot(db.open(), at(5_000), 0).unwrap();
@@ -1001,7 +1205,7 @@ fn parallel_checkpoints_roll_back_together_and_recover_after_unclean_exit() {
         assert_eq!(saved.state, TaskState::Paused);
         assert_eq!(
             engine.events(id).unwrap().last().unwrap().kind,
-            EventKind::RecoveryPause
+            EventKind::ClosePause
         );
     }
     assert!(engine.running().is_none());

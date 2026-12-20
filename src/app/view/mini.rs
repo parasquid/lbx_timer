@@ -20,6 +20,9 @@ impl App {
     pub(super) fn mini_layout(&self) -> Element<'_, Message> {
         let header = row![
             self.hubstaff_badge(false),
+            self.sync_controls_visible().then(|| {
+                container(text(&self.sync_status).size(TEXT_SMALL)).id(Id::new("mini-sync-status"))
+            }),
             Space::new().width(Length::Fill),
             button(text("Full view").size(TEXT_DEFAULT))
                 .style(button::secondary)
@@ -103,6 +106,7 @@ impl App {
                 show_running_count.then(|| text(format!("{running} running")).size(TEXT_DEFAULT)),
             ]
             .align_y(iced::Alignment::Center),
+            self.mini_guidance(),
             container(
                 button(text(label).size(TEXT_TITLE).width(Length::Fill).center())
                     .on_press_maybe(action)
@@ -114,5 +118,74 @@ impl App {
         .spacing(SPACE_M)
         .width(Length::Fill)
         .into()
+    }
+
+    fn mini_guidance(&self) -> Element<'_, Message> {
+        let message = if self.sync_error.is_some() {
+            if self.pending_sync_start.is_some() {
+                Some("Timer hasn’t started. Open Full view to retry sync and start it.".to_owned())
+            } else {
+                Some(
+                    "Sync failed. Open Full view to retry sync. Your local history is saved."
+                        .to_owned(),
+                )
+            }
+        } else if self.sync_enabled() {
+            if self.sync_busy {
+                Some(if self.pending_sync_start.is_some() {
+                    "Checking access before starting this timer.".to_owned()
+                } else {
+                    "Syncing timer changes. Start is available when sync finishes.".to_owned()
+                })
+            } else if self.remote_handoff_available()
+                && !self.local_session_matches_remote_handoff()
+            {
+                if self.can_accept_remote_handoff() {
+                    Some("A paused session is ready. Open Full view to continue here.".to_owned())
+                } else {
+                    Some("Another local session is saved. Open Full view to review it.".to_owned())
+                }
+            } else if self.remote_owner_active() {
+                if self.handoff_request_busy
+                    || self.handoff_request.as_ref().is_some_and(|request| {
+                        request.status == lbx_timer::sync::SyncHandoffRequestStatus::Pending
+                    })
+                {
+                    Some(
+                        "Waiting for the other computer to pause. Open Full view to check."
+                            .to_owned(),
+                    )
+                } else if self.can_accept_remote_handoff() {
+                    Some(
+                        "A timer is running elsewhere. Open Full view to ask it to pause."
+                            .to_owned(),
+                    )
+                } else {
+                    Some("Another local session is saved. Open Full view to review it.".to_owned())
+                }
+            } else if self.sync_workspace.is_none() {
+                Some("Checking sync. Open Full view for details.".to_owned())
+            } else {
+                None
+            }
+        } else {
+            self.start_guidance()
+                .filter(|(_, action)| action.is_none())
+                .map(|(message, _)| message)
+        };
+        message.map_or_else(
+            || Space::new().height(Length::Fixed(0.0)).into(),
+            |message| {
+                container(
+                    text(message)
+                        .size(TEXT_SMALL)
+                        .width(Length::Fill)
+                        .wrapping(iced::widget::text::Wrapping::Word),
+                )
+                .id(Id::new("mini-guidance"))
+                .width(Length::Fill)
+                .into()
+            },
+        )
     }
 }

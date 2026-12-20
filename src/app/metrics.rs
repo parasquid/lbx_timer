@@ -37,8 +37,7 @@ pub(crate) const TIMER_ROW_SPACING: f32 = 4.0;
 /// Rows shown before the timer list scrolls.
 pub(crate) const VISIBLE_TIMER_ROWS: usize = 4;
 /// The play/pause button is square.
-pub(crate) const TIMER_TOGGLE_WIDTH: f32 = TIMER_ROW_HEIGHT;
-pub(crate) const TIMER_ICON_SIZE: f32 = 16.0;
+pub(crate) const TIMER_TOGGLE_WIDTH: f32 = 56.0;
 pub(crate) const TIMER_REMOVE_WIDTH: f32 = 32.0;
 
 // History.
@@ -97,9 +96,11 @@ pub(crate) const SMALL_BUTTON_HEIGHT: f32 = 34.0;
 pub(crate) const DIALOG_WIDTH: f32 = 340.0;
 pub(crate) const REPORT_WIDTH: f32 = 640.0;
 pub(crate) const REPORT_MAX_HEIGHT: f32 = 680.0;
-pub(crate) const CLOCK_STATE_HEIGHT: f32 = 24.0;
+pub(crate) const CLOCK_STATE_HEIGHT: f32 = 44.0;
+pub(crate) const ACTIVE_CLOCK_HEIGHT: f32 = 70.0;
 pub(crate) const CLOCK_HEIGHT: f32 = 80.0;
-pub(crate) const CLOCK_TITLE_HEIGHT: f32 = 30.0;
+pub(crate) const CLOCK_TITLE_HEIGHT: f32 = 20.0;
+pub(crate) const GUIDANCE_BUTTON_HEIGHT: f32 = 26.0;
 /// Current-session total plus the reserved cumulative-total caption.
 pub(crate) const TIMERS_HEADER_HEIGHT: f32 = 40.0;
 pub(crate) const SESSION_TOTAL_CAPTION_HEIGHT: f32 = 16.0;
@@ -111,8 +112,10 @@ pub(crate) const TIME_COLUMN_SMALL_WIDTH: f32 = 72.0;
 pub(crate) const TIME_WITH_TOTAL_WIDTH: f32 = 132.0;
 /// Percent share in a history row.
 pub(crate) const SHARE_COLUMN_WIDTH: f32 = 40.0;
-/// Short columns: timeline start times and the history count.
+/// Short timeline time columns.
 pub(crate) const COMPACT_COLUMN_WIDTH: f32 = 48.0;
+/// Room for a readable history session count.
+pub(crate) const HISTORY_COUNT_WIDTH: f32 = 88.0;
 pub(crate) const SHARE_BAR_HEIGHT: f32 = 8.0;
 pub(crate) const HISTORY_TITLE_HEIGHT: f32 = 22.0;
 pub(crate) const HISTORY_LINE_HEIGHT: f32 = 20.0;
@@ -120,5 +123,3 @@ pub(crate) const HISTORY_LINE_HEIGHT: f32 = 20.0;
 pub(crate) const HISTORY_ROW_CONTENT_HEIGHT: f32 = 44.0;
 pub(crate) const SWATCH_SIZE: f32 = 10.0;
 pub(crate) const SWATCH_RADIUS: f32 = 3.0;
-pub(crate) const TOOLTIP_RADIUS: f32 = 4.0;
-pub(crate) const BORDER_WIDTH: f32 = 1.0;

@@ -24,18 +24,20 @@ that protect it.
   collapsed by default and open only from explicit disclosure controls. Ticks, Start, Pause, Resume, switching,
   End session, errors, and selection do not automatically expand or collapse
   either panel.
-- Every launch starts a new session with one unstarted timer. Start begins it
+- Closing the window pauses every running timer. Only **End session** finishes
+  the session. With sync on or off, reopening on the same computer restores
+  the unfinished session paused. Preserve its timers, names, notes and totals.
+  Exclude time while closed and wait for an explicit start or resume.
+- A fresh session starts with one unstarted timer. Start begins it
   immediately in standalone mode, without a prompt. Hubstaff mode checks at
   launch and automatically starts the current timer on its first verified
   tracking response, including if Hubstaff was already running. Unnamed timers
   display as `Timer N`. Task
   details are optional and consist of Name and multiline Notes in the UI.
   Saved notes retain line breaks and blank lines in History and when resumed.
-- A session's timers behave as one radio group. Every row has its own square
-  play/pause icon button (with a hover label: Start, Resume, or Pause), so any
-  timer starts in one click and the running one pauses in the same step.
-  Icons are drawn as vector shapes rather than font glyphs, so they look the
-  same on every system. Clicking a row body focuses it (clock card and Details)
+- A session's timers behave as one radio group. Label each row action
+  **Start**, **Resume** or **Pause**. Starting a timer pauses the running
+  one in the same step. Clicking a row body focuses it (clock card and Details)
   without starting it immediately. While Hubstaff is stopped this also chooses
   the timer that will follow its next start; while tracking it is focus-only.
   The running row is
@@ -120,12 +122,41 @@ that protect it.
   and recording details wrap/scroll within the report. The overlay does not
   reflow the clock or change its focus, running state, or disclosure states.
 
+## Optional sync
+
+- Open **Settings** from the full window header. During setup show one PocketBase URL
+  field, **Test connection**, the current state and **Save & Enable sync**.
+  Testing must never upload history or change configuration. Require a
+  successful test of the current URL before saving. Explain that everyone
+  who can reach the server can read and change the shared data.
+  Once enabled, show the connected server and status. Keep the bound
+  destination read-only.
+- **Back** returns to the timer without saving edits. Keep local timers
+  running while Settings is open. Preserve recorded sessions when enabling
+  sync and clearly indicate when a restart is needed.
+
+- Group sync state with its action. Describe what the person can do on this
+  computer. An idle session with no owner is available to start. Keep the reason for a
+  blocked start visible near the clock, without requiring a hover.
+- Distinguish checking, unsent changes, failure and successful sync. Offer
+  a retry for a failed request. Explain when retrying starts the timer.
+- For a session on another computer, offer **Continue on this computer**.
+  Explain that accepting pauses any timers running there. Opening the app
+  or declining leaves the other computer untouched. Show **Resume** for a
+  paused session already here. See the [handoff requirements](sync.md#what-should-happen).
+- Confirm control of the shared session before starting time. The last
+  pause releases control after the server acknowledges the handoff. A
+  partially paused parallel session stays on its current computer.
+- Preserve unsent changes across restarts
+  and keep errors visible until recovery. Do not change History's linked
+  continuation action.
+
 ## Hubstaff observation
 
 - The connection is one-way and read-only. Hubstaff stopping pauses LBX and
   preserves its session. LBX controls, End session, sleep, recovery, and close
   never change Hubstaff.
-- Launch follows Hubstaff once: show Checking immediately, wait through
+- A fresh session at launch follows Hubstaff once: show Checking immediately, wait through
   initial stopped/unavailable states, and start the current unstarted local
   timer at the first verified running observation. Never backfill earlier time.
   Local cancellation and failed automatic start consume the startup intent;

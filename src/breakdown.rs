@@ -130,6 +130,7 @@ mod tests {
     fn event(id: i64, task: &str, kind: EventKind, at_ms: i64, elapsed_ms: i64) -> Event {
         Event {
             id,
+            sync_id: format!("test-event-{id}"),
             task_id: task.into(),
             kind,
             occurred_at: at(at_ms),

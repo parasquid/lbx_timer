@@ -137,6 +137,7 @@ mod tests {
     fn event(kind: EventKind, cause: Option<EventCause>, related: Option<&str>) -> Event {
         Event {
             id: 1,
+            sync_id: "test-event-1".into(),
             task_id: "a".into(),
             kind,
             occurred_at: Utc.timestamp_millis_opt(0).unwrap(),

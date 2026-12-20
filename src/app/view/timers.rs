@@ -3,12 +3,8 @@
 use super::widgets::*;
 use crate::app::format::*;
 use crate::app::metrics::*;
-use crate::app::style::tooltip_style;
 use crate::app::{App, Message};
-use crate::widgets::icons::{icon, Icon};
-use iced::widget::{
-    button, checkbox, column, container, row, scrollable, text, tooltip, Id, Space,
-};
+use iced::widget::{button, checkbox, column, container, row, scrollable, text, Id, Space};
 use iced::{Element, Font, Length};
 use lbx_timer::{Timer, TimerState, MAX_TIMERS};
 
@@ -42,7 +38,10 @@ impl App {
         };
 
         let add = button("+ Add timer")
-            .on_press_maybe((timers.len() < MAX_TIMERS).then_some(Message::AddTimer))
+            .on_press_maybe(
+                (timers.len() < MAX_TIMERS && self.sync_session_editable())
+                    .then_some(Message::AddTimer),
+            )
             .style(button::secondary)
             .height(Length::Fixed(SMALL_BUTTON_HEIGHT));
         // Continuations are unique by series in the current session. Summing
@@ -77,7 +76,8 @@ impl App {
         container(
             column![
                 row![
-                    text("Timers").size(TEXT_DEFAULT).width(Length::Fill),
+                    text("Timers").size(TEXT_DEFAULT),
+                    Space::new().width(Length::Fill),
                     column![
                         row![
                             text("This session").size(TEXT_BODY),
@@ -114,8 +114,9 @@ impl App {
                         .size(TEXT_BODY)
                         .text_size(TEXT_BODY)
                         .on_toggle_maybe(
-                            (engine.running_timers().nth(1).is_none())
-                                .then_some(Message::SetParallel)
+                            (engine.running_timers().nth(1).is_none()
+                                && self.sync_session_editable())
+                            .then_some(Message::SetParallel)
                         ),
                     button(text("Mini mode").size(TEXT_BODY))
                         .style(button::secondary)
@@ -144,12 +145,29 @@ impl App {
     ) -> Element<'a, Message> {
         let running = timer.state == TimerState::Running;
         let can_start = self.can_start_timer();
+        let status = match (running, focused == Some(timer.id.as_str())) {
+            (true, true) => Some("Running · selected"),
+            (true, false) => Some("Running"),
+            (false, true) => Some("Selected"),
+            (false, false) => None,
+        };
         let label = button(
             row![
                 swatch(timer.number),
-                text(compact_row_title(&timer.label()))
-                    .width(Length::Fill)
-                    .wrapping(iced::widget::text::Wrapping::None),
+                column![
+                    text(compact_row_title(&timer.label()))
+                        .width(Length::Fill)
+                        .wrapping(iced::widget::text::Wrapping::None),
+                    status.map(|status| text(status).size(TEXT_CAPTION)),
+                ]
+                .spacing(SPACE_2XS)
+                .padding(iced::Padding {
+                    top: 0.0,
+                    right: 0.0,
+                    bottom: SPACE_2XS,
+                    left: 0.0,
+                })
+                .width(Length::Fill),
                 elapsed_with_total(
                     timer.elapsed_ms,
                     timer.is_continued().then(|| timer.total_ms()),
@@ -168,56 +186,44 @@ impl App {
         } else {
             button::secondary
         })
+        .padding([SPACE_2XS, SPACE_S])
         .width(Length::Fill)
         .height(Length::Fixed(TIMER_ROW_HEIGHT));
         // One click starts any timer; the running one is paused in
         // the same step, like a radio group.
-        let (glyph, hint, toggle_message) = match timer.state {
-            TimerState::Running => (
-                Icon::Pause,
-                "Pause",
-                Some(Message::Pause(Some(timer.id.clone()))),
-            ),
+        let (hint, toggle_message) = match timer.state {
+            TimerState::Running => ("Pause", Some(Message::Pause(Some(timer.id.clone())))),
             TimerState::Paused => (
-                Icon::Play,
                 "Resume",
                 can_start.then_some(Message::Start(timer.id.clone())),
             ),
             TimerState::Unstarted => (
-                Icon::Play,
                 "Start",
                 can_start.then_some(Message::Start(timer.id.clone())),
             ),
         };
-        let toggle = tooltip(
-            button(
-                container(icon(glyph, TIMER_ICON_SIZE))
-                    .center_x(Length::Fill)
-                    .center_y(Length::Fill),
-            )
-            .on_press_maybe(toggle_message)
-            .style(button::secondary)
-            .padding(0)
-            .width(Length::Fill)
-            .height(Length::Fixed(TIMER_ROW_HEIGHT)),
-            container(text(hint).size(TEXT_SMALL)).padding([SPACE_2XS, SPACE_S]),
-            tooltip::Position::Top,
+        let toggle = button(
+            container(text(hint).size(TEXT_SMALL).center())
+                .id(format!("timer-toggle-label-{}", timer.id))
+                .center_x(Length::Fill)
+                .center_y(Length::Fill),
         )
-        .style(tooltip_style)
-        .gap(SPACE_XS)
-        // Wait before showing, so moving across the column of buttons
-        // does not flash a label over each one.
-        .delay(TOOLTIP_DELAY);
-        let remove: Element<'_, Message> = if timer.state == TimerState::Unstarted && can_remove {
-            button(centered("×", TEXT_REMOVE_GLYPH))
-                .on_press(Message::RemoveTimer(timer.id.clone()))
-                .style(button::text)
-                .width(Length::Fill)
-                .height(Length::Fixed(TIMER_ROW_HEIGHT))
-                .into()
-        } else {
-            Space::new().into()
-        };
+        .on_press_maybe(toggle_message)
+        .style(button::secondary)
+        .padding(0)
+        .width(Length::Fill)
+        .height(Length::Fixed(TIMER_ROW_HEIGHT));
+        let remove: Element<'_, Message> =
+            if timer.state == TimerState::Unstarted && can_remove && self.sync_session_editable() {
+                button(centered("×", TEXT_REMOVE_GLYPH))
+                    .on_press(Message::RemoveTimer(timer.id.clone()))
+                    .style(button::text)
+                    .width(Length::Fill)
+                    .height(Length::Fixed(TIMER_ROW_HEIGHT))
+                    .into()
+            } else {
+                Space::new().into()
+            };
         container(
             row![
                 label,

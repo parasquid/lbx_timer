@@ -26,20 +26,73 @@ cargo run
 
 The first build may take longer while Cargo downloads and compiles dependencies.
 
-Every launch starts a new **session** holding one timer at `00:00:00`. In
-Hubstaff mode it starts automatically when Hubstaff is confirmed tracking,
-including when Hubstaff was already running at launch. In standalone mode,
-click **Start** to begin. Adding a name or notes is optional. Closing the window pauses
-the running timer and keeps the session in history. If the app crashes, the
-running timer keeps the time up to its last save, and nothing is added for the
-time the app was not running.
+Closing the window pauses all running timers. Reopen on the same computer
+to pick up the unfinished session with its names, notes and recorded time.
+Choose **Resume** when you're ready. Time while closed doesn't count.
+This works with sync on or off. Use **End session** to finish and start fresh.
+
+A new session has one timer at `00:00:00`. In standalone mode, click **Start**.
+In Hubstaff mode a fresh session follows confirmed tracking at launch.
+Restored sessions stay paused.
+
+## Sync between computers
+
+On each computer, open **Settings** at the top of the full window.
+
+1. Enter the [PocketBase server](deploy/pocketbase/README.md) URL, for example
+   `https://pocketbase.example.test`. Use the same URL on both computers.
+2. Choose **Test connection**. This checks access without uploading history.
+3. Choose **Save & Enable sync**. If you already recorded time in the current
+   local session, restart the app to activate sync. Your unfinished session
+   stays paused and saved history syncs on the next launch.
+
+**Anyone who can reach this server can read and change the shared timer
+history, including names and notes.** Keep the service on a trusted private
+network. LBX requires no account, password or token. The PocketBase dashboard
+still requires administrator credentials.
+
+Setup saves `sync.json` in the current working directory. Launch from the
+same directory each time. Git ignores this file. Each computer needs its own
+host ID, so avoid copying the file between computers.
+
+Alternatively, use `lbx-timer --sync-server URL` to save the destination
+and exit. Launch normally to sync. Use `--sync-status` to check connectivity.
+The `LBX_TIMER_SYNC_CONFIG` environment variable overrides the file path.
+For a database selected with `--db`, also pass `--sync` to opt that file in.
+
+### Hand off a session
+
+1. Open LBX Timer on B or choose **Sync now**. A keeps tracking until
+   you choose **Continue on this computer** on B.
+2. A pauses its running timers and sends their final totals. If you already
+   paused or closed A, B can load the saved session directly.
+3. Check the paused time on B and choose **Resume**. Time between pause and
+   resume is excluded. To switch back, repeat these steps on A.
+
+Both computers need the updated app for automatic pausing. If A doesn't
+respond within 30 seconds, check its connection and try again. On an older
+version, pause manually on A and choose **Sync now** on B.
+History's **Resume session** creates linked timers for new work.
+
+Use one computer at a time. If an upload fails, reconnect the original host
+and retry before switching. Keep dashboard records read-only. Sync does not
+merge independent offline edits. The first protocol sends full history in
+one request, with an 8 MiB server limit. See [sync limits and recovery](docs/sync.md#verification-and-remaining-work).
+
+### Diagnosing sync failures
+
+If sync fails, check the log beside the SQLite database. For
+`timer.sqlite3`, the log is `timer.sqlite3.sync.log`. Each entry records UTC
+time, the operation, and a failure code or recovery. Repeated identical
+failures are suppressed. One previous 1 MiB log is kept as `.sync.log.1`.
+The log excludes timer text, server addresses and request bodies.
 
 ## Linked timers
 
 A session's timers are linked like a radio group: at most one runs at a time.
 
-- Every row has its own play/pause button (hover it for its label: Start,
-  Resume, or Pause). Starting any timer pauses whichever timer was running, in
+- Each row has a **Start**, **Resume** or **Pause** button.
+  Starting any timer pauses whichever timer was running, in
   a single save with a single timestamp, so no time is lost or counted twice.
 - **+ Add timer** adds an unstarted timer at `00:00:00` and never affects the
   running timer. While Hubstaff is stopped, selecting that new timer chooses
@@ -66,8 +119,8 @@ When the installed Hubstaff desktop CLI is detected, LBX observes it read-only.
 Start/Resume is available while Hubstaff is tracking. Stopping Hubstaff pauses
 LBX; starting Hubstaff again resumes that same timer unless a local action
 canceled it. Select another current-session timer while Hubstaff is stopped to
-make it the one that starts/resumes next. Launch follows Hubstaff from the first confirmed running response;
-manual pauses and ended sessions stay idle.
+make it the one that starts/resumes next. Only a fresh session follows Hubstaff
+at launch. Restored sessions and manual pauses stay idle.
 **Pause, End session, switching timers, and closing LBX never change Hubstaff.**
 
 The connection needs no API credentials. Its indicator shows tracking,
@@ -200,8 +253,8 @@ When data is saved:
   is lost, and nothing is added for the time the app was not running.
 - Name and Notes are saved on every keystroke for a timer that has run. For a
   timer that has never run, they are kept in memory and written when it first
-  starts; nothing is stored for a session until a timer starts.
-- Closing the window pauses the running timer and closes the session.
+  starts. Closing normally saves unfinished work locally, including unstarted
+  timers, without adding those drafts to History.
 
 SQLite runs in WAL mode with `synchronous = FULL`, so a committed write survives
 a crash or power loss.

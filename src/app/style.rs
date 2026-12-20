@@ -1,6 +1,6 @@
 //! Colors and widget styles.
 
-use crate::app::metrics::{BORDER_WIDTH, SWATCH_RADIUS, TOOLTIP_RADIUS};
+use crate::app::metrics::SWATCH_RADIUS;
 use iced::widget::container;
 use iced::{Border, Color, Theme};
 use lbx_timer::Task as DbTask;
@@ -24,20 +24,6 @@ pub(crate) fn timer_color(number: i64) -> Color {
 
 pub(crate) fn task_color(task: &DbTask) -> Color {
     timer_color(task.position)
-}
-
-/// Hover labels stand out from the panel they float over.
-pub(crate) fn tooltip_style(theme: &Theme) -> container::Style {
-    let palette = theme.extended_palette();
-    container::Style {
-        background: Some(palette.background.strong.color.into()),
-        text_color: Some(palette.background.strong.text),
-        border: Border::default()
-            .rounded(TOOLTIP_RADIUS)
-            .width(BORDER_WIDTH)
-            .color(palette.background.weak.color),
-        ..container::Style::default()
-    }
 }
 
 pub(crate) fn color_block(color: Color) -> impl Fn(&Theme) -> container::Style {

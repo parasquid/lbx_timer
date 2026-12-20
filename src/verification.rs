@@ -1,13 +1,15 @@
 //! Durable verification of time counted while Hubstaff could not be observed.
 
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
 pub type TimeRange = (DateTime<Utc>, DateTime<Utc>);
 pub type AuditAssessment = (VerificationState, String, Vec<TimeRange>);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum VerificationState {
     Unverified,
     Confirmed,
@@ -32,9 +34,10 @@ impl VerificationState {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TimeVerification {
     pub id: i64,
+    pub sync_id: String,
     pub task_id: String,
     pub started_at: DateTime<Utc>,
     pub ended_at: Option<DateTime<Utc>>,
@@ -471,6 +474,7 @@ mod tests {
         assert_eq!(cuts, [(2999, 5499), (6999, 7999)]);
         let interval = TimeVerification {
             id: 1,
+            sync_id: "test-verification-1".into(),
             task_id: "a".into(),
             started_at: at(1000),
             ended_at: Some(at(9000)),
@@ -483,6 +487,7 @@ mod tests {
         };
         let event = crate::storage::Event {
             id: 1,
+            sync_id: "test-event-1".into(),
             task_id: "a".into(),
             kind: crate::storage::EventKind::Start,
             occurred_at: at(0),
@@ -513,6 +518,7 @@ mod tests {
             .unwrap();
         let interval = TimeVerification {
             id: 1,
+            sync_id: "test-verification-2".into(),
             task_id: "a".into(),
             started_at: at(1000),
             ended_at: Some(at(9000)),

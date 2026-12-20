@@ -1,10 +1,14 @@
 # TODO
 
-Planned work only. When an item ships, delete it here and describe the behavior
-in the README or the relevant guide.
+Planned work only. File reproduced defects in [bugs.md](bugs.md). When an
+item ships, delete it here and describe the behavior in the README or the
+relevant guide.
 
 ## Features
 
+- **Extend sync for large histories and recovery after losing a host.**
+  See the [sync implementation plan](sync.md) for scope, design decisions,
+  and remaining verification. Keep sync planning updates there.
 - **Keyboard shortcuts.** `1`–`9` start timer N, `Space` pauses/resumes the
   focused timer, `N` adds a timer. They must not fire while Name or Notes has
   focus. Global (unfocused) hotkeys are unreliable on Wayland; app-focused only.

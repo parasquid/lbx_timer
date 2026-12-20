@@ -34,6 +34,7 @@ impl App {
         .height(Length::Fixed(SMALL_BUTTON_HEIGHT));
         let fields: Element<'_, Message> = if self.details_editable() {
             column![
+                text("Name").size(TEXT_SMALL),
                 // The placeholder is the timer's default name, so an unnamed
                 // timer reads the same here as in the clock card and list.
                 // Typing into an unnamed timer starts from an empty field;
@@ -45,6 +46,7 @@ impl App {
                         .on_input(Message::NameChanged)
                         .padding(PAD_INPUT),
                 ),
+                text("Notes").size(TEXT_SMALL),
                 text_editor(&self.notes)
                     .id(Id::new("task-notes"))
                     .placeholder("Notes")
@@ -69,6 +71,7 @@ impl App {
             };
             container(
                 column![
+                    text("Saved timer · read only").size(TEXT_SMALL),
                     text(name).size(TEXT_TITLE),
                     text(notes)
                         .size(TEXT_BODY)

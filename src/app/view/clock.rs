@@ -3,7 +3,7 @@
 use crate::app::format::*;
 use crate::app::metrics::*;
 use crate::app::{App, Message};
-use iced::widget::{button, column, container, row, text, Id};
+use iced::widget::{button, column, container, row, text, Id, Space};
 use iced::{Element, Font, Length};
 use lbx_timer::TimerState;
 
@@ -33,10 +33,16 @@ impl App {
             Some(timer) => {
                 let (label, message) = self.clock_action(timer);
                 let action = button(label).on_press_maybe(message);
-                let state = match timer.state {
-                    TimerState::Running => "RUNNING",
-                    TimerState::Paused => "PAUSED",
-                    TimerState::Unstarted => "IDLE",
+                let state = if self.remote_handoff_available()
+                    && !self.local_session_matches_remote_handoff()
+                {
+                    "Paused session"
+                } else {
+                    match timer.state {
+                        TimerState::Running => "Running",
+                        TimerState::Paused => "Paused",
+                        TimerState::Unstarted => "Idle",
+                    }
                 };
                 let mut state = if timer.is_continued() {
                     format!(
@@ -47,7 +53,7 @@ impl App {
                     state.to_owned()
                 };
                 if let Some(label) = self.verification_label(Some(&timer.id)) {
-                    state = format!("{state} · {}", label.to_uppercase());
+                    state = format!("{state} · {label}");
                 }
                 (
                     state,
@@ -57,20 +63,16 @@ impl App {
                 )
             }
             None => (
-                "IDLE".to_owned(),
+                "Idle".to_owned(),
                 0,
                 String::new(),
                 button("Start").on_press_maybe(can_start.then_some(Message::Start(String::new()))),
             ),
         };
 
-        let has_time = self
-            .engine
-            .as_ref()
-            .is_some_and(|engine| engine.session().has_recorded_time());
         let end = button("End session")
             .style(button::secondary)
-            .on_press_maybe(has_time.then_some(Message::EndSession));
+            .on_press_maybe(self.can_end_session().then_some(Message::EndSession));
         let action = container(
             action
                 .width(Length::Fill)
@@ -84,30 +86,77 @@ impl App {
             .width(Length::Fill)
             .height(Length::Fixed(BUTTON_HEIGHT));
 
-        container(
-            column![
+        let guidance: Element<'_, Message> = if let Some((message, action)) = self.start_guidance()
+        {
+            let action: Element<'_, Message> = match action {
+                Some((label, message)) => container(
+                    button(label)
+                        .style(button::secondary)
+                        .on_press(message)
+                        .height(Length::Fixed(GUIDANCE_BUTTON_HEIGHT)),
+                )
+                .id(Id::new("clock-guidance-action"))
+                .into(),
+                None => Space::new().into(),
+            };
+            container(
+                row![
+                    column![
+                        text(state)
+                            .size(TEXT_META)
+                            .width(Length::Fill)
+                            .wrapping(iced::widget::text::Wrapping::None),
+                        text(message)
+                            .size(TEXT_META)
+                            .width(Length::Fill)
+                            .wrapping(iced::widget::text::Wrapping::Word),
+                    ]
+                    .spacing(SPACE_2XS)
+                    .width(Length::Fill),
+                    action,
+                ]
+                .spacing(SPACE_S)
+                .align_y(iced::Alignment::Center),
+            )
+            .id(Id::new("clock-guidance"))
+            .width(Length::Fill)
+            .height(Length::Fixed(CLOCK_STATE_HEIGHT))
+            .into()
+        } else {
+            container(
                 text(state)
                     .size(TEXT_BODY)
                     .width(Length::Fill)
                     .height(Length::Fixed(CLOCK_STATE_HEIGHT))
                     .center(),
+            )
+            .id(Id::new("clock-guidance"))
+            .width(Length::Fill)
+            .height(Length::Fixed(CLOCK_STATE_HEIGHT))
+            .into()
+        };
+
+        container(
+            column![
                 text(format_duration(total_ms))
                     .font(Font::MONOSPACE)
-                    .size(TEXT_CLOCK)
+                    .size(60.0)
                     .width(Length::Fill)
-                    .height(Length::Fixed(CLOCK_HEIGHT))
+                    .height(Length::Fixed(ACTIVE_CLOCK_HEIGHT))
                     .center(),
                 text(title)
                     .size(TEXT_TITLE)
                     .width(Length::Fill)
                     .height(Length::Fixed(CLOCK_TITLE_HEIGHT))
                     .center(),
+                guidance,
+                Space::new().height(Length::Fixed(SPACE_2XS)),
                 row![action, end]
                     .spacing(SPACE_L)
                     .width(Length::Fill)
                     .height(Length::Fixed(BUTTON_HEIGHT)),
             ]
-            .spacing(SPACE_M)
+            .spacing(SPACE_XS)
             .width(Length::Fill)
             .height(Length::Fill),
         )

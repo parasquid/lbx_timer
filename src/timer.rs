@@ -2,8 +2,9 @@ use crate::breakdown::{self, Segment};
 use crate::event_log::{self, Continuation, LogEntry};
 use crate::storage::{
     timer_label, AppData, AppError, Event, EventKind, NewTimer, SeriesTotal, SessionEnd,
-    SessionSummary, SwitchTarget, Task, TaskState,
+    SessionSummary, SwitchTarget, SyncBinding, Task, TaskState,
 };
+use crate::sync::{HandoffTimerState, PortableHandoff, PortableHandoffTimer};
 use chrono::{DateTime, Utc};
 use std::collections::{HashMap, HashSet};
 use thiserror::Error;
@@ -120,9 +121,15 @@ impl Timer {
     /// continuation. Loading a session replaces such timers.
     fn is_pristine(&self) -> bool {
         self.state == TimerState::Unstarted
-            && self.name.trim().is_empty()
-            && self.notes.trim().is_empty()
+            && self.number == 1
+            && self.id == self.series_id
+            && self.name.is_empty()
+            && self.notes.is_empty()
             && self.continues_task_id.is_none()
+            && self.elapsed_ms == 0
+            && self.excluded_ms == 0
+            && self.prior.total_ms == 0
+            && self.prior.sessions == 0
     }
 
     /// Display name: the user's name or "Timer N".
@@ -181,6 +188,13 @@ impl CurrentSession {
         self.timers.iter().any(Timer::is_persisted)
     }
 
+    fn is_pristine(&self) -> bool {
+        !self.persisted
+            && !self.parallel
+            && self.timers.len() == 1
+            && self.timers.iter().all(Timer::is_pristine)
+    }
+
     fn index_of(&self, id: &str) -> Result<usize, TimerError> {
         self.timers
             .iter()
@@ -198,18 +212,63 @@ impl CurrentSession {
 pub struct TimerEngine {
     db: AppData,
     session: CurrentSession,
+    restored_from_checkpoint: bool,
+    restored_from_local_checkpoint: bool,
     last_mono_ms: u64,
     last_wall_ms: i64,
     notice: Option<String>,
+    sync_enabled: bool,
 }
 
 impl TimerEngine {
     /// Recover an uncertain running interval at the last checkpoint and close
-    /// any session an unclean exit left open. Every launch then begins a new
-    /// session holding one unstarted timer; nothing starts automatically.
-    pub fn boot(mut db: AppData, now: DateTime<Utc>, mono_ms: u64) -> Result<Self, TimerError> {
-        let mut notice = None;
+    /// any session an unclean exit left open. A checkpoint written by a clean
+    /// window close restores that same unfinished session with every timer
+    /// paused; otherwise launch begins a fresh session.
+    pub fn boot(db: AppData, now: DateTime<Utc>, mono_ms: u64) -> Result<Self, TimerError> {
+        Self::boot_inner(db, now, mono_ms, false)
+    }
+
+    fn boot_inner(
+        mut db: AppData,
+        now: DateTime<Utc>,
+        mono_ms: u64,
+        sync_enabled: bool,
+    ) -> Result<Self, TimerError> {
         db.recover_time_verifications()?;
+        if let Some(handoff) = db.take_local_session_checkpoint()? {
+            return Ok(Self {
+                db,
+                session: current_session_from_handoff(&handoff),
+                restored_from_checkpoint: true,
+                restored_from_local_checkpoint: true,
+                last_mono_ms: mono_ms,
+                last_wall_ms: now.timestamp_millis(),
+                notice: None,
+                sync_enabled,
+            });
+        }
+        if sync_enabled {
+            if let Some((handoff, _released)) = db.local_handoff()? {
+                let ended = db
+                    .session(&handoff.session_id)?
+                    .is_some_and(|session| session.ended_at.is_some());
+                if !ended {
+                    return Ok(Self {
+                        db,
+                        session: current_session_from_handoff(&handoff),
+                        restored_from_checkpoint: true,
+                        restored_from_local_checkpoint: false,
+                        last_mono_ms: mono_ms,
+                        last_wall_ms: now.timestamp_millis(),
+                        notice: None,
+                        sync_enabled,
+                    });
+                }
+            }
+        }
+
+        let mut notice = None;
         // Close sessions first so their end time is the last checkpoint,
         // before the recovery event below touches `updated_at`.
         db.close_abandoned_sessions()?;
@@ -231,9 +290,362 @@ impl TimerEngine {
         Ok(Self {
             db,
             session: CurrentSession::fresh(),
+            restored_from_checkpoint: false,
+            restored_from_local_checkpoint: false,
             last_mono_ms: mono_ms,
             last_wall_ms: now.timestamp_millis(),
             notice,
+            sync_enabled,
+        })
+    }
+
+    /// Start in synced mode after applying the same-computer checkpoint and
+    /// crash recovery rules as local-only startup.
+    pub fn boot_synced(db: AppData, now: DateTime<Utc>, mono_ms: u64) -> Result<Self, TimerError> {
+        Self::boot_inner(db, now, mono_ms, true)
+    }
+
+    /// True when this launch restored the same computer's saved close
+    /// checkpoint. Hubstaff must not start restored timers just because the
+    /// tracker is already running.
+    pub fn restored_from_checkpoint(&self) -> bool {
+        self.restored_from_checkpoint
+    }
+
+    /// Whether the current session exactly matches a remote paused checkpoint.
+    /// A shared session ID alone is insufficient: revisions may carry newer
+    /// timer totals, notes, links, events, or verification results.
+    pub fn matches_handoff(&self, handoff: &PortableHandoff) -> Result<bool, TimerError> {
+        if self.session.id != handoff.session_id {
+            return Ok(false);
+        }
+        let local = self.handoff_snapshot(Utc::now())?;
+        Ok(local.format_version == handoff.format_version
+            && local.session_id == handoff.session_id
+            && local.parallel == handoff.parallel
+            && local.persisted == handoff.persisted
+            && (!local.persisted || local.started_at == handoff.started_at)
+            && local.timers == handoff.timers
+            && local.events == handoff.events
+            && local.verifications == handoff.verifications)
+    }
+
+    pub fn can_restore_handoff(&self, handoff: &PortableHandoff) -> Result<bool, TimerError> {
+        if self.session.id != handoff.session_id && !self.session.is_pristine() {
+            return Ok(false);
+        }
+        if self
+            .db
+            .local_handoff()?
+            .is_some_and(|(local, released)| !released && local.session_id == handoff.session_id)
+            && !self.matches_handoff(handoff)?
+        {
+            return Ok(false);
+        }
+        if self.restored_from_local_checkpoint && self.session.id == handoff.session_id {
+            return self.matches_handoff(handoff);
+        }
+        Ok(true)
+    }
+
+    pub fn sync_enabled(&self) -> bool {
+        self.sync_enabled
+    }
+
+    pub fn session_is_pristine(&self) -> bool {
+        self.session.is_pristine()
+    }
+
+    pub fn sync_destination(&self) -> Result<Option<SyncBinding>, TimerError> {
+        Ok(self.db.sync_destination()?)
+    }
+
+    /// Attach an already open pristine local engine to an explicitly selected
+    /// sync destination without replacing its in-memory session.
+    pub fn bind_sync_destination(&mut self, binding: &SyncBinding) -> Result<(), TimerError> {
+        self.db.bind_sync_destination(binding)?;
+        self.sync_enabled = true;
+        Ok(())
+    }
+
+    /// Pause every running timer, save a portable checkpoint locally, and
+    /// return the payload for the provider. The session remains open and can
+    /// be resumed later; the caller marks it released only after the provider
+    /// acknowledges the matching revision.
+    pub fn pause_for_handoff(
+        &mut self,
+        now: DateTime<Utc>,
+        mono_ms: u64,
+    ) -> Result<PortableHandoff, TimerError> {
+        let handoff = self.pause_and_save_checkpoint(now, mono_ms, true)?;
+        self.sync_enabled = true;
+        Ok(handoff)
+    }
+
+    fn pause_and_save_checkpoint(
+        &mut self,
+        now: DateTime<Utc>,
+        mono_ms: u64,
+        for_sync: bool,
+    ) -> Result<PortableHandoff, TimerError> {
+        self.advance(now, mono_ms)?;
+        let running = self
+            .session
+            .timers
+            .iter()
+            .filter(|timer| timer.state == TimerState::Running)
+            .map(|timer| (timer.id.as_str(), timer.raw_elapsed_ms()))
+            .collect::<Vec<_>>();
+        self.db.save_running_batch(
+            &running,
+            now,
+            Some((
+                EventKind::ClosePause,
+                Some("Window closed; session saved paused."),
+            )),
+        )?;
+        for timer in &mut self.session.timers {
+            if timer.state == TimerState::Running {
+                timer.state = TimerState::Paused;
+            }
+        }
+        let handoff = self.handoff_snapshot(now)?;
+        if for_sync {
+            self.db.save_local_handoff(&handoff, false)?;
+        } else {
+            self.db.save_local_session_checkpoint(&handoff)?;
+        }
+        self.sync_clock(now, mono_ms);
+        Ok(handoff)
+    }
+
+    /// Close a synced window without persisting a placeholder-only session.
+    /// Any edited, continued, added, running, or recorded timer still gets a
+    /// durable handoff so unstarted work and existing time are preserved.
+    pub fn pause_for_close_handoff(
+        &mut self,
+        now: DateTime<Utc>,
+        mono_ms: u64,
+    ) -> Result<Option<PortableHandoff>, TimerError> {
+        if self.session.is_pristine() {
+            self.advance(now, mono_ms)?;
+            return Ok(None);
+        }
+        self.pause_and_save_checkpoint(now, mono_ms, self.sync_enabled)
+            .map(Some)
+    }
+
+    /// Record a provider acknowledgement for the exact local handoff.
+    pub fn mark_handoff_released(
+        &mut self,
+        session_id: &str,
+        revision: u64,
+        generation: u64,
+    ) -> Result<(), TimerError> {
+        self.db
+            .mark_handoff_released(session_id, revision, generation)?;
+        Ok(())
+    }
+
+    /// Accept a newer server snapshot for a session already present locally.
+    /// Any unsent outbox operation blocks reconciliation so it remains
+    /// available for normal replay and stale-command handling.
+    pub fn mark_handoff_released_from_remote(
+        &mut self,
+        handoff: &PortableHandoff,
+        workspace_revision: u64,
+        workspace_generation: u64,
+    ) -> Result<(), TimerError> {
+        if !self.db.pending_sync_commands()?.is_empty() {
+            return Err(AppError::SyncConflict(
+                "pending sync operations must be resolved before checkpoint reconciliation".into(),
+            )
+            .into());
+        }
+        self.db.mark_handoff_released_from_remote(
+            handoff,
+            workspace_revision,
+            workspace_generation,
+        )?;
+        Ok(())
+    }
+
+    pub fn local_handoff(&self) -> Result<Option<(PortableHandoff, bool)>, TimerError> {
+        Ok(self.db.local_handoff()?)
+    }
+
+    pub fn save_local_handoff(
+        &mut self,
+        handoff: &PortableHandoff,
+        released: bool,
+    ) -> Result<(), TimerError> {
+        self.db.save_local_handoff(handoff, released)?;
+        Ok(())
+    }
+
+    pub fn queue_sync_command(
+        &mut self,
+        command: &crate::sync::SyncCommand,
+    ) -> Result<(), TimerError> {
+        self.db.queue_sync_command(command)?;
+        Ok(())
+    }
+
+    pub fn pending_sync_commands(&self) -> Result<Vec<crate::sync::SyncCommand>, TimerError> {
+        Ok(self.db.pending_sync_commands()?)
+    }
+
+    pub fn remove_sync_command(&mut self, operation_id: &str) -> Result<(), TimerError> {
+        self.db.remove_sync_command(operation_id)?;
+        Ok(())
+    }
+
+    pub fn clear_local_handoff(&mut self, session_id: &str) -> Result<(), TimerError> {
+        self.db.clear_local_handoff(session_id)?;
+        Ok(())
+    }
+
+    /// Drop only a legacy checkpoint that is provably an untouched placeholder.
+    /// Any local record, edited timer, link, parallel mode, or queued operation
+    /// keeps the checkpoint for review.
+    pub fn clear_legacy_pristine_handoff_if_unreferenced(
+        &mut self,
+        session_id: &str,
+    ) -> Result<bool, TimerError> {
+        if self.session.id != session_id || !self.session.is_pristine() {
+            return Ok(false);
+        }
+        let Some((handoff, released)) = self.db.local_handoff()? else {
+            return Ok(false);
+        };
+        if released
+            || handoff.session_id != session_id
+            || !handoff.is_pristine_placeholder()
+            || !self.db.pending_sync_commands()?.is_empty()
+            || self.db.session(session_id)?.is_some()
+            || !self.db.session_tasks(session_id)?.is_empty()
+            || !self.db.session_events(session_id)?.is_empty()
+        {
+            return Ok(false);
+        }
+        for timer in &handoff.timers {
+            if self.db.task(&timer.id)?.is_some() {
+                return Ok(false);
+            }
+            let prior = self.db.series_total(&timer.series_id)?;
+            if prior.total_ms != 0 || prior.sessions != 0 {
+                return Ok(false);
+            }
+        }
+
+        self.db.clear_local_handoff(session_id)?;
+        self.session = CurrentSession::fresh();
+        Ok(true)
+    }
+
+    fn handoff_snapshot(&self, now: DateTime<Utc>) -> Result<PortableHandoff, TimerError> {
+        let started_at = if self.session.persisted {
+            self.db
+                .session(&self.session.id)?
+                .map(|session| session.started_at)
+                .unwrap_or(now)
+        } else {
+            now
+        };
+        let mut timers = Vec::new();
+        for timer in &self.session.timers {
+            let stored = if timer.is_persisted() {
+                self.db.task(&timer.id)?
+            } else {
+                None
+            };
+            timers.push(PortableHandoffTimer {
+                id: timer.id.clone(),
+                position: timer.number,
+                created_at: stored.as_ref().map(|task| task.created_at),
+                updated_at: stored.as_ref().map(|task| task.updated_at),
+                completed_at: stored.as_ref().and_then(|task| task.completed_at),
+                name: timer.name.clone(),
+                notes: timer.notes.clone(),
+                state: if timer.state == TimerState::Unstarted {
+                    HandoffTimerState::Unstarted
+                } else {
+                    HandoffTimerState::Paused
+                },
+                elapsed_ms: timer.elapsed_ms,
+                raw_elapsed_ms: timer.raw_elapsed_ms(),
+                excluded_ms: timer.excluded_ms,
+                series_id: timer.series_id.clone(),
+                continues_task_id: timer.continues_task_id.clone(),
+                prior_total_ms: timer.prior.total_ms,
+                prior_sessions: timer.prior.sessions,
+            });
+        }
+        let mut events = Vec::new();
+        let mut verifications = Vec::new();
+        if self.session.persisted {
+            for (index, event) in self
+                .db
+                .session_events(&self.session.id)?
+                .into_iter()
+                .enumerate()
+            {
+                events.push(crate::storage::PortableEvent {
+                    sync_id: event.sync_id,
+                    session_position: index as i64,
+                    task_id: event.task_id,
+                    kind: event.kind,
+                    occurred_at: event.occurred_at,
+                    elapsed_ms: event.elapsed_ms,
+                    details: event.details,
+                    cause: event.cause,
+                    related_task_id: event.related_task_id,
+                });
+            }
+            let timer_ids = self
+                .session
+                .timers
+                .iter()
+                .map(|timer| timer.id.as_str())
+                .collect::<HashSet<_>>();
+            verifications = self
+                .db
+                .time_verifications()?
+                .into_iter()
+                .filter(|verification| timer_ids.contains(verification.task_id.as_str()))
+                .map(|verification| {
+                    let excluded_ms = verification
+                        .excluded_elapsed_ranges()
+                        .iter()
+                        .map(|(start, end)| end.saturating_sub(*start))
+                        .sum();
+                    crate::storage::PortableVerification {
+                        sync_id: verification.sync_id,
+                        task_id: verification.task_id,
+                        started_at: verification.started_at,
+                        ended_at: verification.ended_at,
+                        elapsed_start_ms: verification.elapsed_start_ms,
+                        elapsed_end_ms: verification.elapsed_end_ms,
+                        state: verification.state,
+                        reason: verification.reason,
+                        evidence: verification.evidence,
+                        excluded_ranges: verification.excluded_ranges,
+                        excluded_ms,
+                    }
+                })
+                .collect();
+        }
+        Ok(PortableHandoff {
+            format_version: 1,
+            revision: 0,
+            generation: 0,
+            session_id: self.session.id.clone(),
+            started_at,
+            parallel: self.session.parallel,
+            persisted: self.session.persisted,
+            timers,
+            events,
+            verifications,
         })
     }
 
@@ -282,6 +694,81 @@ impl TimerEngine {
     /// Stored history grouped by linked session.
     pub fn session_history(&self) -> Result<Vec<SessionSummary>, TimerError> {
         Ok(self.db.session_summaries()?)
+    }
+
+    pub fn export_history(&self) -> Result<crate::storage::PortableHistory, TimerError> {
+        Ok(self.db.export_history()?)
+    }
+
+    pub fn merge_history(
+        &mut self,
+        history: &crate::storage::PortableHistory,
+    ) -> Result<(), TimerError> {
+        self.db.merge_history(history)?;
+        self.refresh_priors()?;
+        Ok(())
+    }
+
+    /// Merge authenticated workspace history. A newer completion for this
+    /// host's acknowledged released handoff closes the stale local session
+    /// row and starts a fresh placeholder in memory.
+    pub fn merge_synced_history(
+        &mut self,
+        history: &crate::storage::PortableHistory,
+        remote_revision: u64,
+    ) -> Result<(), TimerError> {
+        let current_id = self.session.id.clone();
+        let replaces_current = self.db.local_handoff()?.is_some_and(|(handoff, released)| {
+            released
+                && handoff.session_id == current_id
+                && remote_revision > handoff.revision
+                && history
+                    .sessions
+                    .iter()
+                    .any(|session| session.id == current_id)
+        });
+        self.db.merge_synced_history(history, remote_revision)?;
+        if replaces_current {
+            self.session = CurrentSession::fresh();
+        }
+        self.refresh_priors()?;
+        Ok(())
+    }
+
+    /// Materialize a claimed paused session into this host's SQLite file and
+    /// replace only a pristine local placeholder or an older copy of the same
+    /// session. Existing unrelated local work remains untouched.
+    pub fn restore_handoff(
+        &mut self,
+        handoff: &PortableHandoff,
+        now: DateTime<Utc>,
+        mono_ms: u64,
+    ) -> Result<(), TimerError> {
+        handoff
+            .validate()
+            .map_err(|error| AppError::InvalidPortableHistory(error.to_string()))?;
+        if !self.can_restore_handoff(handoff)? {
+            let reason = if self.session.id == handoff.session_id {
+                "this local session differs from the shared checkpoint; both copies were preserved for reconciliation"
+            } else {
+                "another local session has changes; sync handoff was left available"
+            };
+            return Err(AppError::SyncConflict(reason.into()).into());
+        }
+        if self.running_timers().next().is_some() {
+            return Err(AppError::SyncConflict(
+                "pause the current local timer before claiming a synced session".into(),
+            )
+            .into());
+        }
+        self.db.apply_handoff(handoff)?;
+        self.session = current_session_from_handoff(handoff);
+        self.restored_from_checkpoint = true;
+        self.restored_from_local_checkpoint = false;
+        self.refresh_priors()?;
+        self.sync_enabled = true;
+        self.sync_clock(now, mono_ms);
+        Ok(())
     }
 
     /// Build a read-only aggregate snapshot, including current names, notes,
@@ -641,11 +1128,11 @@ impl TimerEngine {
         self.close_session(SessionEnd::User, now, mono_ms)
     }
 
-    /// Pause the running timer for a window close and close the session.
-    /// Timers stay paused in history; the next launch starts a new session.
+    /// Pause and save a local checkpoint when the window closes. The same
+    /// unfinished session is restored on the next launch; only End session
+    /// completes it.
     pub fn pause_for_close(&mut self, now: DateTime<Utc>, mono_ms: u64) -> Result<(), TimerError> {
-        self.close_session(SessionEnd::AppClose, now, mono_ms)
-            .map(|_| ())
+        self.pause_for_close_handoff(now, mono_ms).map(|_| ())
     }
 
     /// Close the current session in storage (if anything was recorded) and
@@ -668,6 +1155,7 @@ impl TimerEngine {
         } else {
             None
         };
+        self.db.clear_local_handoff(&self.session.id)?;
         self.session = CurrentSession::fresh();
         self.sync_clock(now, mono_ms);
         Ok(closed)
@@ -988,11 +1476,56 @@ impl TimerEngine {
     }
 }
 
+fn current_session_from_handoff(handoff: &PortableHandoff) -> CurrentSession {
+    let timers = handoff
+        .timers
+        .iter()
+        .map(|timer| Timer {
+            id: timer.id.clone(),
+            number: timer.position,
+            name: timer.name.clone(),
+            notes: timer.notes.clone(),
+            state: match timer.state {
+                HandoffTimerState::Unstarted => TimerState::Unstarted,
+                HandoffTimerState::Paused => TimerState::Paused,
+            },
+            elapsed_ms: timer.elapsed_ms,
+            excluded_ms: timer.excluded_ms,
+            series_id: timer.series_id.clone(),
+            continues_task_id: timer.continues_task_id.clone(),
+            prior: SeriesTotal {
+                total_ms: timer.prior_total_ms,
+                sessions: timer.prior_sessions,
+            },
+        })
+        .collect::<Vec<_>>();
+    let next_number = timers.iter().map(|timer| timer.number).max().unwrap_or(0) + 1;
+    CurrentSession {
+        id: handoff.session_id.clone(),
+        persisted: handoff.persisted,
+        parallel: handoff.parallel,
+        timers,
+        next_number,
+    }
+}
+
 impl Drop for TimerEngine {
     /// Fallback when the engine is dropped without a window-close request:
     /// close the session at the last checkpoint, never counting the time since.
     fn drop(&mut self) {
-        if self.session.persisted {
+        if self.sync_enabled {
+            let needs_checkpoint = self.running_timers().next().is_some()
+                || (self.db.local_handoff().ok().flatten().is_none()
+                    && !self.session.is_pristine());
+            if needs_checkpoint {
+                let now =
+                    DateTime::from_timestamp_millis(self.last_wall_ms).unwrap_or_else(Utc::now);
+                let mono = self.last_mono_ms;
+                if let Err(error) = self.pause_for_handoff(now, mono) {
+                    eprintln!("lbx-timer: could not save sync handoff: {error}");
+                }
+            }
+        } else if self.session.persisted {
             let now = DateTime::from_timestamp_millis(self.last_wall_ms).unwrap_or_else(Utc::now);
             let mono = self.last_mono_ms;
             if let Err(error) = self.pause_for_close(now, mono) {
@@ -1040,6 +1573,190 @@ mod tests {
     }
 
     #[test]
+    fn closing_skips_only_a_pristine_synced_session_and_preserves_other_checkpoints() {
+        let empty_path = test_path("empty-sync-close");
+        {
+            let mut engine =
+                TimerEngine::boot_synced(AppData::open(&empty_path).unwrap(), at(0), 0).unwrap();
+            assert!(engine
+                .pause_for_close_handoff(at(1_000), 1_000)
+                .unwrap()
+                .is_none());
+            assert!(engine.local_handoff().unwrap().is_none());
+        }
+        let empty_db = AppData::open(&empty_path).unwrap();
+        assert!(empty_db.local_handoff().unwrap().is_none());
+        drop(empty_db);
+        let reopened =
+            TimerEngine::boot_synced(AppData::open(&empty_path).unwrap(), at(2_000), 2_000)
+                .unwrap();
+        assert!(!reopened.session().persisted);
+        assert_eq!(reopened.timers().len(), 1);
+        assert_eq!(reopened.timers()[0].state, TimerState::Unstarted);
+        drop(reopened);
+        cleanup(&empty_path);
+
+        let draft_path = test_path("draft-sync-close");
+        let draft_id;
+        {
+            let mut engine =
+                TimerEngine::boot_synced(AppData::open(&draft_path).unwrap(), at(0), 0).unwrap();
+            draft_id = first_timer(&engine);
+            engine
+                .update_name_notes(&draft_id, "Draft", "Keep this unstarted edit")
+                .unwrap();
+            assert!(engine
+                .pause_for_close_handoff(at(1_000), 1_000)
+                .unwrap()
+                .is_some());
+            let (handoff, _) = engine.local_handoff().unwrap().unwrap();
+            assert_eq!(handoff.timers[0].name, "Draft");
+            assert_eq!(handoff.timers[0].notes, "Keep this unstarted edit");
+        }
+        let reopened =
+            TimerEngine::boot_synced(AppData::open(&draft_path).unwrap(), at(2_000), 2_000)
+                .unwrap();
+        assert_eq!(reopened.timer(&draft_id).unwrap().name, "Draft");
+        assert_eq!(
+            reopened.timer(&draft_id).unwrap().notes,
+            "Keep this unstarted edit"
+        );
+        drop(reopened);
+        cleanup(&draft_path);
+
+        let recorded_path = test_path("recorded-sync-close");
+        let recorded_id;
+        let recorded_session;
+        {
+            let mut engine =
+                TimerEngine::boot_synced(AppData::open(&recorded_path).unwrap(), at(0), 0).unwrap();
+            recorded_id = first_timer(&engine);
+            recorded_session = engine.session().id.clone();
+            engine.start(&recorded_id, at(0), 0).unwrap();
+            engine.tick(at(5_000), 5_000).unwrap();
+            assert!(engine
+                .pause_for_close_handoff(at(5_000), 5_000)
+                .unwrap()
+                .is_some());
+        }
+        let reopened =
+            TimerEngine::boot_synced(AppData::open(&recorded_path).unwrap(), at(6_000), 6_000)
+                .unwrap();
+        assert_eq!(reopened.session().id, recorded_session);
+        assert_eq!(reopened.timer(&recorded_id).unwrap().elapsed_ms, 5_000);
+        assert_eq!(
+            reopened.timer(&recorded_id).unwrap().state,
+            TimerState::Paused
+        );
+        drop(reopened);
+        cleanup(&recorded_path);
+    }
+
+    #[test]
+    fn local_clean_close_restores_recorded_session_paused_without_counting_gap() {
+        let path = test_path("local-close-restore-recorded");
+        let session_id;
+        let timer_id;
+        {
+            let mut engine = TimerEngine::boot(AppData::open(&path).unwrap(), at(0), 0).unwrap();
+            session_id = engine.session().id.clone();
+            timer_id = first_timer(&engine);
+            engine.start(&timer_id, at(0), 0).unwrap();
+            engine.tick(at(5_000), 5_000).unwrap();
+            engine.pause_for_close(at(5_000), 5_000).unwrap();
+            assert_eq!(engine.session().id, session_id);
+            assert_eq!(engine.timer(&timer_id).unwrap().state, TimerState::Paused);
+        }
+
+        let reopened = TimerEngine::boot(AppData::open(&path).unwrap(), at(60_000), 0).unwrap();
+        assert_eq!(reopened.session().id, session_id);
+        assert_eq!(reopened.timer(&timer_id).unwrap().elapsed_ms, 5_000);
+        assert_eq!(reopened.timer(&timer_id).unwrap().state, TimerState::Paused);
+        assert_eq!(
+            kinds(&reopened, &timer_id),
+            vec![EventKind::Start, EventKind::ClosePause]
+        );
+        let summary = reopened
+            .session_history()
+            .unwrap()
+            .into_iter()
+            .find(|summary| summary.session.id == session_id)
+            .unwrap();
+        assert_eq!(summary.session.ended_at, None);
+        assert_eq!(summary.total_ms(), 5_000);
+        drop(reopened);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn local_clean_close_preserves_unstarted_edits_and_added_timers_without_history_rows() {
+        let path = test_path("local-close-restore-draft");
+        let session_id;
+        let edited_id;
+        let added_id;
+        {
+            let mut engine = TimerEngine::boot(AppData::open(&path).unwrap(), at(0), 0).unwrap();
+            session_id = engine.session().id.clone();
+            edited_id = first_timer(&engine);
+            engine
+                .update_name_notes(&edited_id, "Draft", "Keep this local note")
+                .unwrap();
+            added_id = engine.add_timer().unwrap();
+            engine
+                .update_name_notes(&added_id, "Another draft", "Keep this too")
+                .unwrap();
+            assert!(!engine.db.has_sync_state().unwrap());
+            engine.pause_for_close(at(1_000), 1_000).unwrap();
+        }
+
+        let reopened = TimerEngine::boot(AppData::open(&path).unwrap(), at(60_000), 0).unwrap();
+        assert_eq!(reopened.session().id, session_id);
+        assert_eq!(reopened.timers().len(), 2);
+        assert_eq!(reopened.timer(&edited_id).unwrap().name, "Draft");
+        assert_eq!(
+            reopened.timer(&edited_id).unwrap().notes,
+            "Keep this local note"
+        );
+        assert_eq!(reopened.timer(&added_id).unwrap().name, "Another draft");
+        assert_eq!(reopened.timer(&added_id).unwrap().notes, "Keep this too");
+        assert!(reopened
+            .timers()
+            .iter()
+            .all(|timer| timer.state == TimerState::Unstarted));
+        assert!(!reopened.session().persisted);
+        assert!(reopened.session_history().unwrap().is_empty());
+        assert!(reopened.history().unwrap().is_empty());
+        assert!(!reopened.db.has_sync_state().unwrap());
+        drop(reopened);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn local_checkpoint_is_restored_when_sync_is_enabled_on_reopen() {
+        let path = test_path("local-checkpoint-sync-activation");
+        let session_id;
+        let timer_id;
+        {
+            let mut engine = TimerEngine::boot(AppData::open(&path).unwrap(), at(0), 0).unwrap();
+            session_id = engine.session().id.clone();
+            timer_id = first_timer(&engine);
+            engine.start(&timer_id, at(0), 0).unwrap();
+            engine.tick(at(2_000), 2_000).unwrap();
+            engine.pause_for_close(at(2_000), 2_000).unwrap();
+        }
+
+        let restored =
+            TimerEngine::boot_synced(AppData::open(&path).unwrap(), at(90_000), 0).unwrap();
+        assert!(restored.sync_enabled());
+        assert!(restored.restored_from_checkpoint());
+        assert_eq!(restored.session().id, session_id);
+        assert_eq!(restored.timer(&timer_id).unwrap().elapsed_ms, 2_000);
+        assert_eq!(restored.timer(&timer_id).unwrap().state, TimerState::Paused);
+        drop(restored);
+        cleanup(&path);
+    }
+
+    #[test]
     fn pause_resume_excludes_paused_time() {
         let path = test_path("pause-resume");
         let mut engine = TimerEngine::boot(AppData::open(&path).unwrap(), at(0), 0).unwrap();
@@ -1083,7 +1800,7 @@ mod tests {
     }
 
     #[test]
-    fn every_boot_starts_a_new_session_with_one_unstarted_timer() {
+    fn clean_close_reopens_the_same_session_paused_until_end_session() {
         let path = test_path("manual-start");
         let mut engine = TimerEngine::boot(AppData::open(&path).unwrap(), at(0), 0).unwrap();
         assert_eq!(engine.timers().len(), 1);
@@ -1097,10 +1814,10 @@ mod tests {
         drop(engine);
 
         let reopened = TimerEngine::boot(AppData::open(&path).unwrap(), at(60_000), 0).unwrap();
-        assert_ne!(reopened.session().id, first_session);
+        assert_eq!(reopened.session().id, first_session);
         assert_eq!(reopened.timers().len(), 1);
-        assert_eq!(reopened.timers()[0].state, TimerState::Unstarted);
-        assert_ne!(reopened.timers()[0].id, id);
+        assert_eq!(reopened.timers()[0].state, TimerState::Paused);
+        assert_eq!(reopened.timers()[0].id, id);
         let previous = reopened.task(&id).unwrap().unwrap();
         assert_eq!(previous.state, TaskState::Paused);
         assert_eq!(previous.elapsed_ms, 5_000);
@@ -1112,9 +1829,27 @@ mod tests {
         assert_eq!(history.len(), 1);
         let session = &history[0].session;
         assert_eq!(session.id, first_session);
-        assert_eq!(session.end_reason, Some(SessionEnd::AppClose));
-        assert_eq!(session.ended_at, Some(at(5_000)));
+        assert_eq!(session.end_reason, None);
+        assert_eq!(session.ended_at, None);
         drop(reopened);
+
+        let mut reopened = TimerEngine::boot(AppData::open(&path).unwrap(), at(61_000), 0).unwrap();
+        reopened.end_session(at(61_000), 0).unwrap();
+        assert_ne!(reopened.session().id, first_session);
+        drop(reopened);
+
+        let after_end = TimerEngine::boot(AppData::open(&path).unwrap(), at(62_000), 0).unwrap();
+        assert_ne!(after_end.session().id, first_session);
+        assert_eq!(after_end.timers()[0].state, TimerState::Unstarted);
+        let ended = after_end
+            .session_history()
+            .unwrap()
+            .into_iter()
+            .find(|summary| summary.session.id == first_session)
+            .unwrap();
+        assert_eq!(ended.session.end_reason, Some(SessionEnd::User));
+        assert_eq!(ended.session.ended_at, Some(at(61_000)));
+        drop(after_end);
         cleanup(&path);
     }
 

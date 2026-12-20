@@ -12,10 +12,12 @@ mod widgets;
 use super::metrics::*;
 use super::{App, Message};
 use iced::widget::{
-    button, column, container, opaque, responsive, row, scrollable, stack, text, tooltip, Id, Space,
+    button, column, container, opaque, responsive, row, scrollable, stack, text, text_input,
+    tooltip, Id, Space,
 };
 use iced::{Element, Length};
 use lbx_timer::provider::HubstaffStatus;
+use lbx_timer::sync_client::SyncConfig;
 
 impl App {
     pub(crate) fn view(&self) -> Element<'_, Message> {
@@ -35,6 +37,10 @@ impl App {
             .center_x(Length::Fill)
             .center_y(Length::Fill)
             .into();
+        }
+
+        if self.settings_open {
+            return self.settings_page();
         }
 
         if self.mini_mode {
@@ -62,13 +68,206 @@ impl App {
     }
 
     pub(crate) fn title_bar(&self) -> Element<'_, Message> {
-        row![
+        let mut title = row![
             text("LBX Timer").size(TEXT_APP_TITLE),
             Space::new().width(Length::Fill),
-            self.hubstaff_badge(true),
-        ]
-        .height(Length::Fixed(TITLE_BAR_HEIGHT))
-        .align_y(iced::Alignment::Center)
+        ];
+        if self.sync_controls_visible() {
+            let status = tooltip(
+                container(
+                    text(&self.sync_status)
+                        .size(TEXT_SMALL)
+                        .wrapping(iced::widget::text::Wrapping::None),
+                )
+                .id(Id::new("sync-status"))
+                .padding([SPACE_XS, SPACE_S]),
+                container(
+                    text(self.sync_status_detail())
+                        .size(TEXT_SMALL)
+                        .width(Length::Fill)
+                        .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+                )
+                .padding([SPACE_XS, SPACE_S]),
+                tooltip::Position::Bottom,
+            );
+            title = title.push(status);
+        }
+        title = title.push(
+            container(
+                button("Settings")
+                    .on_press(Message::OpenSettings)
+                    .style(button::secondary)
+                    .height(Length::Fixed(SMALL_BUTTON_HEIGHT)),
+            )
+            .id(Id::new("settings-button")),
+        );
+        container(
+            title
+                .push(self.hubstaff_badge(false))
+                .spacing(SPACE_S)
+                .height(Length::Fixed(TITLE_BAR_HEIGHT))
+                .align_y(iced::Alignment::Center),
+        )
+        .id(Id::new("title-bar"))
+        .width(Length::Fill)
+        .into()
+    }
+
+    pub(crate) fn settings_page(&self) -> Element<'_, Message> {
+        let normalized_url = SyncConfig::for_personal_workspace(&self.settings_server_url)
+            .ok()
+            .map(|config| config.server_url);
+        let can_save = self.sync_config.is_none()
+            && self.settings_test_succeeded
+            && !self.settings_test_pending
+            && normalized_url.as_deref() == self.settings_tested_url.as_deref()
+            && !(self.explicit_database && self.sync_config.is_none());
+        let test_label = if self.settings_test_pending {
+            "Testing…"
+        } else {
+            "Test connection"
+        };
+        let scope_note = if self.explicit_database && self.sync_config.is_none() {
+            Some("This window uses an alternate database. Configure sync from the default database to keep its settings separate.")
+        } else {
+            None
+        };
+        let sharing_note = text("Sync uploads your full timer history, including session times, timer names, notes, and events. Anyone who can reach this server can read or change your timer history.")
+            .size(TEXT_BODY)
+            .width(Length::Fill)
+            .wrapping(iced::widget::text::Wrapping::Word);
+
+        let sync_section: Element<'_, Message> = if let Some(config) = self.sync_config.as_ref() {
+            let (status, action) = self
+                .sync_guidance()
+                .unwrap_or_else(|| ("Sync is ready.".into(), None));
+            let action: Element<'_, Message> = match action {
+                Some((label, message)) => container(
+                    button(label)
+                        .style(button::secondary)
+                        .on_press(message)
+                        .height(Length::Fixed(SMALL_BUTTON_HEIGHT)),
+                )
+                .id(Id::new("settings-sync-action"))
+                .into(),
+                None => Space::new().into(),
+            };
+            column![
+                text("Sync is enabled").size(TEXT_TITLE),
+                text(format!("Server: {}", config.server_url))
+                    .size(TEXT_BODY)
+                    .width(Length::Fill)
+                    .wrapping(iced::widget::text::Wrapping::Word),
+                row![
+                    text(status)
+                        .size(TEXT_BODY)
+                        .width(Length::Fill)
+                        .wrapping(iced::widget::text::Wrapping::Word),
+                    action,
+                ]
+                .spacing(SPACE_M)
+                .align_y(iced::Alignment::Center),
+            ]
+            .spacing(SPACE_L)
+            .width(Length::Fill)
+            .into()
+        } else if let Some(config) = self.saved_sync_config.as_ref() {
+            column![
+                text("Sync is saved for the next restart.").size(TEXT_TITLE),
+                text(format!("Server: {}", config.server_url))
+                    .size(TEXT_BODY)
+                    .width(Length::Fill)
+                    .wrapping(iced::widget::text::Wrapping::Word),
+                text("Your current local session stays on this computer. Finish or close it, then restart LBX Timer to connect.")
+                    .size(TEXT_BODY)
+                    .width(Length::Fill)
+                    .wrapping(iced::widget::text::Wrapping::Word),
+            ]
+            .spacing(SPACE_L)
+            .width(Length::Fill)
+            .into()
+        } else {
+            let result_status = match (
+                self.settings_test_pending,
+                self.settings_test_succeeded,
+                self.settings_status.as_deref(),
+            ) {
+                (true, _, _) => "Testing the server connection…".to_owned(),
+                (_, true, Some(status)) => status.to_owned(),
+                (_, false, Some(error)) => format!(
+                    "Connection failed: {error}. Your timer history has not been uploaded. Test again after checking the server address."
+                ),
+                _ => "Test the connection before saving.".to_owned(),
+            };
+            column![
+                text("Sync is off").size(TEXT_TITLE),
+                text("PocketBase server URL").size(TEXT_BODY),
+                text_input("https://your-pocketbase-server", &self.settings_server_url)
+                    .id(Id::new("sync-server-url"))
+                    .on_input(Message::SettingsServerChanged)
+                    .padding(PAD_INPUT)
+                    .width(Length::Fill),
+                row![
+                    container(
+                        button(test_label)
+                            .style(button::secondary)
+                            .on_press_maybe(
+                                (!self.settings_test_pending)
+                                    .then_some(Message::TestSettingsConnection)
+                            )
+                            .height(Length::Fixed(SMALL_BUTTON_HEIGHT))
+                    )
+                    .id(Id::new("test-sync-connection")),
+                    text(result_status)
+                        .size(TEXT_SMALL)
+                        .width(Length::Fill)
+                        .wrapping(iced::widget::text::Wrapping::Word),
+                ]
+                .spacing(SPACE_M)
+                .align_y(iced::Alignment::Center),
+                scope_note.map(|note| {
+                    text(note)
+                        .size(TEXT_SMALL)
+                        .width(Length::Fill)
+                        .wrapping(iced::widget::text::Wrapping::Word)
+                }),
+                container(
+                    button("Save & Enable sync")
+                        .style(button::primary)
+                        .on_press_maybe(can_save.then_some(Message::SaveEnableSync))
+                        .height(Length::Fixed(BUTTON_HEIGHT))
+                )
+                .id(Id::new("save-enable-sync")),
+            ]
+            .spacing(SPACE_L)
+            .width(Length::Fill)
+            .into()
+        };
+        container(
+            column![
+                row![
+                    container(text("Settings").size(TEXT_HEADING)).id(Id::new("settings-title")),
+                    Space::new().width(Length::Fill),
+                    container(
+                        button("Back")
+                            .style(button::secondary)
+                            .on_press(Message::CloseSettings)
+                            .height(Length::Fixed(SMALL_BUTTON_HEIGHT))
+                    )
+                    .id(Id::new("settings-back")),
+                ]
+                .align_y(iced::Alignment::Center),
+                text("Sync").size(TEXT_TITLE),
+                sync_section,
+                sharing_note,
+            ]
+            .spacing(SPACE_L)
+            .width(Length::Fill),
+        )
+        .id(Id::new("settings-page"))
+        .padding(PAD_PAGE)
+        .width(Length::Fill)
+        .height(Length::Fill)
         .into()
     }
 

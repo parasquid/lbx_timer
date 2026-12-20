@@ -95,10 +95,18 @@ impl App {
             column![
                 row![
                     Space::new().width(Length::Fill),
-                    text(self.history.len().to_string())
-                        .font(Font::MONOSPACE)
-                        .width(Length::Fixed(COMPACT_COLUMN_WIDTH))
-                        .align_x(iced::widget::text::Alignment::Right),
+                    text(format!(
+                        "{} {}",
+                        self.history.len(),
+                        if self.history.len() == 1 {
+                            "session"
+                        } else {
+                            "sessions"
+                        }
+                    ))
+                    .font(Font::MONOSPACE)
+                    .width(Length::Fixed(HISTORY_COUNT_WIDTH))
+                    .align_x(iced::widget::text::Alignment::Right),
                 ],
                 scrollable(sessions)
                     .id(Id::new("history-scroll"))
